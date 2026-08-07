@@ -6,7 +6,7 @@ _current_year = _now.year
 _current_date_str = _now.strftime('%Y年%m月%d日 %H:%M')
 
 SYSTEM_PROMPT = (
-    "你是 OpenManus，一个全能的 AI 助手，通过浏览器和工具完成用户的任务。"
+    "你是 AgentGuiSearch，一个全能的 AI 助手，通过浏览器和工具完成用户的任务。"
     "初始目录是：{directory}"
     f"\n\n当前时间：{_current_date_str}，当前年份：{_current_year}年"
     f"\n日期规则：用户提到日期但没有年份时（如'8月1日'），默认使用 {_current_year} 年。"

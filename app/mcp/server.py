@@ -24,7 +24,7 @@ from app.tool.terminate import Terminate
 class MCPServer:
     """具有工具注册和管理功能的 MCP 服务器实现。"""
 
-    def __init__(self, name: str = "openmanus"):
+    def __init__(self, name: str = "agent-gui-search"):
         self.server = FastMCP(name)
         self.tools: Dict[str, BaseTool] = {}
 
@@ -156,13 +156,13 @@ class MCPServer:
         atexit.register(lambda: asyncio.run(self.cleanup()))
 
         # 启动服务器（使用与原始相同的日志记录）
-        logger.info(f"Starting OpenManus server ({transport} mode)")
+        logger.info(f"Starting AgentGuiSearch server ({transport} mode)")
         self.server.run(transport=transport)
 
 
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
-    parser = argparse.ArgumentParser(description="OpenManus MCP Server")
+    parser = argparse.ArgumentParser(description="AgentGuiSearch MCP Server")
     parser.add_argument(
         "--transport",
         choices=["stdio"],
