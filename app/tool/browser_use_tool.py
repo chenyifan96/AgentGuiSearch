@@ -25,6 +25,10 @@ _BROWSER_DESCRIPTION = """\
 浏览器自动化工具，提供简洁的操作接口：
 
 ## 核心操作（推荐使用）
+* vision_task: GUI-Plus 视觉代理一次性完成复杂表单填写/页面操作子任务 - 参数 goal 描述要完成的目标
+  示例: vision_task(goal="填写机票搜索表单：出发城市北京，到达城市上海，出发日期8月12日，然后点击搜索")
+  说明: 用于城市选择器等复杂组件，GUI-Plus 会循环截图并操作直到完成。优先使用它填整个表单。
+
 * click: 点击元素 - 参数 element_description 描述要点击的元素
   示例: click(element_description="搜索按钮")
   示例: click(element_description="1月30日")
@@ -50,6 +54,41 @@ click 和 type 内部自动选择最佳策略：
 """
 
 Context = TypeVar("Context")
+
+
+def _repair_json_object(raw: str) -> Optional[dict]:
+    """尝试修复 LLM 返回的畸形 JSON 对象（针对 extract_content 的 tool_call 参数结构）。
+
+    返回解析后的 dict；无法修复时返回 None，由调用方决定回退策略。
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        pass
+
+    # 修复1: 相邻字符串之间缺逗号 → "text": "..." "metadata" → "text": "...", "metadata"
+    s = re.sub(r'"\s+"', '", "', s)
+    # 修复2: 值后紧跟对象/数组缺逗号 → "text": "..." {"x":1} → "text": "...", {"x":1}
+    s = re.sub(r'"\s*([\[{])', '",\\1', s)
+    # 修复3: 数字/括号值后紧跟字符串缺逗号 → ...:1 "key" → ...:1, "key"
+    s = re.sub(r'([0-9}\]])\s*(")', r'\1,\2', s)
+
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        # 补全缺失的右花括号
+        open_b = s.count('{')
+        close_b = s.count('}')
+        if open_b > close_b:
+            s = s + '}' * (open_b - close_b)
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError:
+                return None
+        return None
 
 
 class BrowserUseTool(BaseTool, Generic[Context]):
@@ -684,23 +723,46 @@ Page content:
                     )
 
                     if response and response.tool_calls:
-                        args = json.loads(response.tool_calls[0].function.arguments)
+                        try:
+                            args = json.loads(response.tool_calls[0].function.arguments)
+                        except (json.JSONDecodeError, TypeError) as e:
+                            logger.warning(f"[extract] LLM 返回的 JSON 解析失败({e})，尝试修复...")
+                            args = _repair_json_object(
+                                response.tool_calls[0].function.arguments
+                            )
+                            if args is None:
+                                logger.info(
+                                    "[extract] JSON 修复失败，回退 GUI-Plus 视觉分析..."
+                                )
+                                vision_result = await self._vision_analyze(context, goal)
+                                if vision_result and not vision_result.error:
+                                    return vision_result
+                                return ToolResult(
+                                    output="无法解析 LLM 提取结果且视觉分析失败，请重试 extract_content。"
+                                )
                         extracted_content = args.get("extracted_content", {})
                         extracted_text = extracted_content.get("text", "") if isinstance(extracted_content, dict) else str(extracted_content)
 
-                        # === 日期合理性校验：提取内容中的年份与当前年份差距过大 → 疑似编造 ===
+                        # === 日期合理性校验：只有疑似"价格/航班"数据时才把旧年份当作"编造" ===
                         if extracted_text:
                             from datetime import datetime as _dt
                             current_year = _dt.now().year
                             found_years = re.findall(r'(20\d{2})[-/年]', str(extracted_content))
+                            # 页面正常内容（版权、历史数据、表单默认值）常含旧年份，
+                            # 只有同时出现价格/航班等可编造数据时才值得标记不可信
+                            looks_like_flight_data = any(kw in str(extracted_content) for kw in
+                                ["价格", "票价", "元", "¥", "航班", "往返", "单程", "起售", "特价"])
                             for y in found_years:
                                 if abs(int(y) - current_year) > 1:
-                                    logger.warning(f"[extract] 提取内容包含可疑年份 {y}（当前 {current_year}），标记为不可信")
-                                    extracted_content = {
-                                        "text": f"⚠️ 提取结果包含异常年份({y})，可能是模型编造的数据，不可信。页面实际内容不可靠，请换用其他方式或网站。",
-                                        "metadata": {"source": page.url, "untrusted": True}
-                                    }
-                                    extracted_text = extracted_content["text"]
+                                    if looks_like_flight_data:
+                                        logger.warning(f"[extract] 提取内容含疑似编造的年份 {y}（当前 {current_year}），标记为不可信")
+                                        extracted_content = {
+                                            "text": f"⚠️ 提取结果包含异常年份({y})，可能是模型编造的数据，不可信。页面实际内容不可靠，请换用其他方式或网站。",
+                                            "metadata": {"source": page.url, "untrusted": True}
+                                        }
+                                        extracted_text = extracted_content["text"]
+                                    else:
+                                        logger.info(f"[extract] 提取内容含年份 {y}（无价格/航班数据，保留原文，可能为页面正常内容）")
                                     break
 
                         # 检测文本提取结果是否有效
@@ -775,6 +837,14 @@ Page content:
                     return ToolResult(output=f"Waited for {seconds_to_wait} seconds")
 
                 # 简化的 click 操作：智能路由（JavaScript -> 视觉模型）
+                # GUI-Plus 交互式驾驶：完成需要多步操作的子任务（如填写整个机票表单）
+                elif action == "vision_task":
+                    if not goal:
+                        return ToolResult(
+                            error="goal is required for 'vision_task' action"
+                        )
+                    return await self._execute_vision_task(context, goal)
+
                 elif action == "click":
                     if not element_description:
                         return ToolResult(
@@ -1283,6 +1353,284 @@ Page content:
             traceback.print_exc()
             return ToolResult(error=f"[vision] 执行失败: {str(e)}")
 
+    # ========== Phase 2: GUI-Plus 交互式驾驶（vision_task） ==========
+
+    @staticmethod
+    def _parse_vision_response(response: str) -> Optional[dict]:
+        """从 GUI-Plus 响应中提取并修复 JSON 对象。失败返回 None。"""
+        if not response:
+            return None
+        m = re.search(r"\{[\s\S]*\}", response.strip())
+        if not m:
+            return None
+        fixed = m.group()
+        # 复用坐标修复模式（与 _execute_vision_action 相同）
+        fixed = re.sub(r'(?<!")(y")(?=\s*:)', r'"\1', fixed)
+        fixed = re.sub(r'"x":\s*\[(\d+),\s*(\d+)\]', r'"x": \1, "y": \2', fixed)
+        fixed = re.sub(r'"y":\s*\[(\d+),\s*(\d+)\]', r'"y": \1', fixed)
+        fixed = re.sub(
+            r'"x":\s*(\d+),\s*(\d+)\s*([,}])',
+            lambda m2: f'"x": {m2.group(1)}, "y": {m2.group(2)}{m2.group(3)}',
+            fixed,
+        )
+        parsed = _repair_json_object(fixed)
+        if parsed is not None:
+            return parsed
+        # 兜底：整体解析失败时，单独提取 action 和 parameters
+        act = re.search(r'"action"\s*:\s*"([^"]+)"', response)
+        par = re.search(r'"parameters"\s*:\s*(\{[\s\S]*?\})\s*[,}]', response)
+        if act:
+            result = {"action": act.group(1).strip()}
+            if par:
+                pp = _repair_json_object(par.group(1))
+                if pp:
+                    result["parameters"] = pp
+            return result
+        return None
+
+    async def _execute_guiplus_task_action(self, page, action_type: str, params: dict) -> str:
+        """执行 GUI-Plus 返回的单个动作，返回结果描述文本。"""
+        try:
+            if action_type == "CLICK":
+                x, y = params.get("x"), params.get("y")
+                if isinstance(x, list):
+                    x = x[0]
+                if isinstance(y, list):
+                    y = y[0]
+                if x is None or y is None:
+                    return f"CLICK 缺少坐标: {params}"
+                try:
+                    x, y = int(x), int(y)
+                except (ValueError, TypeError):
+                    return f"CLICK 坐标格式错误"
+                await page.mouse.click(x, y)
+                await asyncio.sleep(0.5)
+                return f"已点击 ({x},{y}) {params.get('description', '')}"
+            elif action_type == "TYPE":
+                text = params.get("text", "")
+                if not text:
+                    mm = re.search(r"[''\"](\S+?)[''\"]", params.get("description", ""))
+                    if mm:
+                        text = mm.group(1)
+                if not text:
+                    return "TYPE 缺少文本"
+                x, y = params.get("x"), params.get("y")
+                if isinstance(x, list):
+                    x = x[0]
+                if isinstance(y, list):
+                    y = y[0]
+                if x is not None and y is not None:
+                    try:
+                        await page.mouse.click(int(x), int(y))
+                        await asyncio.sleep(0.3)
+                    except Exception:
+                        pass
+                await page.keyboard.press("Control+a")
+                await asyncio.sleep(0.1)
+                await page.keyboard.type(text)
+                if params.get("needs_enter"):
+                    await page.keyboard.press("Enter")
+                await asyncio.sleep(0.5)
+                return f"已输入 '{text}'"
+            elif action_type == "SCROLL":
+                direction = params.get("direction", "down")
+                amount = params.get("amount", "medium")
+                delta = {"small": 300, "medium": 600, "large": 1000}.get(amount, 600)
+                sign = -1 if direction == "up" else 1
+                await page.mouse.wheel(0, sign * delta)
+                await asyncio.sleep(0.4)
+                return f"已{direction}滚动"
+            elif action_type == "KEY_PRESS":
+                key = params.get("key", "")
+                await page.keyboard.press(key)
+                await asyncio.sleep(0.3)
+                return f"已按键 {key}"
+            else:
+                return f"未知动作 {action_type}"
+        except Exception as e:
+            return f"执行动作失败: {e}"
+
+    async def _verify_form_state(self, page, goal: str) -> tuple:
+        """验证机票表单是否已填好目标城市。返回 (是否满足, 当前状态描述)。"""
+        dep = re.search(r"出发(?:城市)?\s*[:：]?\s*([一-龥]{2,4})", goal)
+        arr = re.search(r"(?:到达|抵达)(?:城市)?\s*[:：]?\s*([一-龥]{2,4})", goal)
+        dep_city = dep.group(1) if dep else None
+        arr_city = arr.group(1) if arr else None
+        inputs = []
+        try:
+            inputs = await page.evaluate(
+                """() => {
+                    const out = [];
+                    document.querySelectorAll('input').forEach(el => {
+                        const v = (el.value || '').trim();
+                        const rect = el.getBoundingClientRect();
+                        if (v && rect.width > 0) {
+                            const id = (el.id || '').toLowerCase();
+                            const name = (el.name || '').toLowerCase();
+                            if (id.includes('city') || name.includes('city') || id.includes('dep') ||
+                                name.includes('dep') || id.includes('arr') || name.includes('arr')) {
+                                out.push({ key: id || name, val: v });
+                            }
+                        }
+                    });
+                    return out;
+                }"""
+            )
+        except Exception:
+            inputs = []
+        state = "; ".join(f"{i['key']}={i['val']}" for i in inputs)
+        if not dep_city and not arr_city:
+            return True, state  # 无法解析目标城市，信任 FINISH
+        vals = " ".join(i["val"] for i in inputs)
+        ok = True
+        if dep_city and dep_city not in vals:
+            ok = False
+        if arr_city and arr_city not in vals:
+            ok = False
+        return ok, state or "（未检测到城市输入框）"
+
+    async def _execute_vision_task(
+        self, context, goal: str, max_iterations: int = 8
+    ) -> ToolResult:
+        """GUI-Plus 交互式驾驶：循环"截图→决策→执行→看新截图"，直到任务完成或失败。
+
+        与一次性 _execute_vision_action 不同，这里 GUI-Plus 能看到每次操作的结果，
+        能根据新截图自动纠偏，适合填写整个表单等需要多步操作的子任务。
+        """
+        page = await context.get_current_page()
+        await page.bring_to_front()
+        await page.wait_for_load_state()
+
+        api_key = os.getenv("DASHSCOPE_API_KEY") or config.llm.get("default", {}).get("api_key", "")
+        from openai import AsyncOpenAI
+
+        client = AsyncOpenAI(
+            api_key=api_key, base_url="https://dashscope.aliyuncs.com/compatible-mode/v1"
+        )
+
+        driver_prompt = (
+            "你是一个顶级的AI视觉操作代理，负责在一个网页上完成给定的任务。\n"
+            "每次你会收到当前页面的截图以及任务描述。请观察截图，决定下一步操作。\n"
+            "你只能返回一个 JSON 对象，格式：\n"
+            '{"action": "<CLICK|TYPE|SCROLL|KEY_PRESS|FINISH|FAIL>", "parameters": {...}, "thought": "<一句话思考>"}\n'
+            "动作说明：\n"
+            '- CLICK: {"x": <整数>, "y": <整数>, "description": "<点了什么>"}\n'
+            '- TYPE: {"x": <整数>, "y": <整数>, "text": "<文字>", "needs_enter": <bool>}。先点击输入框再输入。\n'
+            '- SCROLL: {"direction": "up|down", "amount": "small|medium|large"}\n'
+            '- KEY_PRESS: {"key": "<Enter|Escape|...>"}\n'
+            '- FINISH: {"message": "<总结>"}。仅当任务目标全部达成、表单已正确填好时使用。\n'
+            '- FAIL: {"reason": "<失败原因>"}。仅当任务确定无法完成时使用。\n'
+            "要求：坐标必须是目标元素的实际中心位置；不要用固定坐标，每次根据截图判断。"
+        )
+
+        messages = [{"role": "system", "content": driver_prompt}]
+        consecutive_scrolls = 0
+
+        for i in range(1, max_iterations + 1):
+            logger.info(f"[vision_task] 第 {i}/{max_iterations} 轮，截图让 GUI-Plus 决策...")
+            try:
+                screenshot_bytes = await page.screenshot(type="png", full_page=False)
+            except Exception as e:
+                return ToolResult(error=f"[vision_task] 截图失败: {e}")
+            screenshot_b64 = base64.b64encode(screenshot_bytes).decode()
+            image_url = f"data:image/png;base64,{screenshot_b64}"
+            try:
+                debug_dir = Path("debug_html")
+                debug_dir.mkdir(exist_ok=True)
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                (debug_dir / f"{ts}_vision_task_{i}.png").write_bytes(screenshot_bytes)
+            except Exception:
+                pass
+
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                        {"type": "text", "text": f"任务：{goal}\n这是第 {i} 轮。观察截图，执行下一步。已完成且表单正确则返回 FINISH。"},
+                    ],
+                }
+            )
+
+            try:
+                completion = await client.chat.completions.create(
+                    model="gui-plus", messages=messages
+                )
+                response = completion.choices[0].message.content or ""
+            except Exception as e:
+                return ToolResult(error=f"[vision_task] GUI-Plus 调用失败: {e}")
+            if not response.strip():
+                return ToolResult(error="[vision_task] GUI-Plus 返回空响应")
+
+            parsed = self._parse_vision_response(response)
+            if parsed is None:
+                return ToolResult(error=f"[vision_task] 无法解析 GUI-Plus 响应: {response[:120]}")
+            action_type = str(parsed.get("action", "")).strip().upper()
+            params = parsed.get("parameters", {}) or {}
+            if not isinstance(params, dict):
+                params = {}
+            logger.info(f"[vision_task] 第{i}轮动作: {action_type} {str(params)[:80]}")
+
+            messages.append({"role": "assistant", "content": response})
+
+            # SCROLL 死循环保护：连续滚动过多 → 强制 GUI-Plus 停止滚动、直接点击
+            if action_type == "SCROLL":
+                consecutive_scrolls += 1
+                if consecutive_scrolls >= 3:
+                    logger.warning(
+                        f"[vision_task] GUI-Plus 连续滚动 {consecutive_scrolls} 次，疑似死循环，介入干预"
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "你已经连续滚动多次但页面没有明显变化。请停止滚动，直接点击目标输入框/按钮（即使不在视野中央），或确认无法完成返回 FAIL。",
+                                }
+                            ],
+                        }
+                    )
+                    continue
+            else:
+                consecutive_scrolls = 0
+
+            if action_type == "FINISH":
+                ok, form_state = await self._verify_form_state(page, goal)
+                if ok:
+                    return ToolResult(
+                        output=f"[vision_task] 任务完成: {goal}\n表单状态: {form_state}"
+                    )
+                logger.info(f"[vision_task] FINISH 但表单未达要求: {form_state}，继续")
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"表单尚未满足任务要求（当前：{form_state}）。请继续操作修正，直到表单正确。",
+                            }
+                        ],
+                    }
+                )
+                continue
+
+            if action_type == "FAIL":
+                reason = params.get("reason", "") if isinstance(params, dict) else ""
+                return ToolResult(error=f"[vision_task] GUI-Plus 判定任务失败: {reason}")
+
+            result_text = await self._execute_guiplus_task_action(page, action_type, params)
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"上一步执行结果: {result_text}"}
+                    ],
+                }
+            )
+
+        return ToolResult(error=f"[vision_task] 超过最大轮数 {max_iterations} 仍未完成任务")
+
     async def _vision_analyze(
         self, context: BrowserContext, goal: str
     ) -> ToolResult:
@@ -1647,6 +1995,49 @@ Page content:
 
     # ========== 简化的 click 和 type 接口 ==========
 
+    async def _click_submit_button(self, page) -> Optional[str]:
+        """直接查找并点击真正的搜索/提交按钮元素（input[type=submit]/button），返回点击的元素描述。
+
+        视觉坐标点击常点不中 submit 元素导致表单不提交；直接点元素本身最可靠。
+        优先精确匹配"搜索/查询"，排除"查看订单"等干扰项。
+        """
+        try:
+            return await page.evaluate(
+                """() => {
+                    const isVisible = (el) => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && r.y >= 0 && r.y <= window.innerHeight;
+                    };
+                    const textOf = (el) => (el.value || el.textContent || el.title || '').trim();
+                    const exclude = ['订单', '查看', '历史', '记录', '登录', '注册', '收藏'];
+                    const cands = Array.from(document.querySelectorAll(
+                        'input[type="submit"], button[type="submit"], button, a, [role="button"], [class*="search"], [class*="btn"]'
+                    )).filter(isVisible);
+                    // 第一轮：精确匹配 搜索/查询/search
+                    for (const el of cands) {
+                        const t = textOf(el);
+                        const tl = t.toLowerCase();
+                        if (t === '搜索' || t === '查询' || tl === 'search' || t === '查' || t === '搜') {
+                            el.click(); return t || el.tagName;
+                        }
+                    }
+                    // 第二轮：包含"搜"或"查"且不含排除词，文本简短
+                    for (const el of cands) {
+                        const t = textOf(el);
+                        if (t.length > 6) continue;
+                        if (exclude.some(x => t.includes(x))) continue;
+                        const tl = t.toLowerCase();
+                        if (t.includes('搜') || t.includes('查') || tl.includes('search')) {
+                            el.click(); return t || el.tagName;
+                        }
+                    }
+                    return null;
+                }"""
+            )
+        except Exception as e:
+            logger.warning(f"[click] 搜索按钮点击失败: {e}")
+            return None
+
     async def _click(self, context: BrowserContext, element_description: str) -> ToolResult:
         """
         简化的点击操作，自动选择最佳策略：
@@ -1682,6 +2073,26 @@ Page content:
                 # ⚠️ 不使用 Playwright 部分匹配（如text="8"会匹配到价格/其他日期/任意数字）
                 # 直接走 gui-plus 视觉模型，由视觉 AI 在截图上看清楚日历再点击
                 return await self._execute_vision_action(context, f"点击日历中的{element_description}，看清楚日期后再点击", "click")
+
+            # 搜索/查询/提交按钮：优先直接点真正的 submit 元素（视觉坐标点击常点不中，无法触发表单提交）
+            is_search_like = any(kw in element_description for kw in
+                ["搜索", "查询", "查一下", "查找", "search", "submit", "提交"])
+            if is_search_like:
+                url_before = page.url
+                clicked = await self._click_submit_button(page)
+                if clicked:
+                    await asyncio.sleep(2.5)  # 等待可能的页面跳转
+                    url_after = page.url
+                    if url_after != url_before:
+                        logger.info(f"[click] 搜索按钮点击触发跳转: {url_before[:50]} → {url_after[:50]}")
+                        return ToolResult(
+                            output=f"[click] 成功点击搜索按钮并触发跳转: {url_after[:80]}"
+                        )
+                    logger.info(f"[click] 已点击搜索按钮元素，但 URL 未变化（可能弹窗或需等待）")
+                    return ToolResult(
+                        output=f"[click] 已点击搜索按钮（{clicked}），URL 未跳转，可能页面无变化或需要等待加载"
+                    )
+                logger.info(f"[click] 未找到搜索 submit 元素，回退常规点击")
 
             # 策略1: 使用 Playwright locator 精确查找（优先文字精确匹配）
             try:
@@ -1854,11 +2265,195 @@ Page content:
         await asyncio.sleep(0.5)  # 等待DOM更新
         return await self._readback_active_input(page)
 
+    async def _focus_city_input(self, page, is_destination: bool) -> bool:
+        """通过 JS 定位城市输入框并点击其交互容器（qcbox / ant-select），确保获得焦点。
+
+        qunar 的 qcbox 组件会用 placeholder 浮层挡住输入框，直接点输入框无效，
+        必须点 .qunar-qcbox 容器才能聚焦；ant-select 同理需点 selector。
+        返回是否成功聚焦。
+        """
+        try:
+            target = await page.evaluate(
+                """(isDest) => {
+                    const inputs = document.querySelectorAll('input');
+                    let best = null;
+                    for (const el of inputs) {
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) continue;  // 只找可见输入框
+                        const id = (el.id || '').toLowerCase();
+                        const name = (el.name || '').toLowerCase();
+                        const ph = (el.placeholder || '').toLowerCase();
+                        const isDestMatch = isDest && (
+                            name.includes('tocity') || name.includes('arrcity') ||
+                            id.includes('arrcity') || ph.includes('到达') || ph.includes('目的')
+                        );
+                        const isDepMatch = !isDest && (
+                            name.includes('fromcity') || name.includes('depcity') ||
+                            id.includes('depcity') || ph.includes('出发')
+                        );
+                        if (isDestMatch || isDepMatch) { best = el; break; }
+                    }
+                    if (!best) return null;
+                    // 优先点击交互容器（qcbox / ant-select selector），placeholder 浮层挡在输入框上
+                    const container = best.closest('.qunar-qcbox') || best.closest('.ant-select') || best;
+                    const r = container.getBoundingClientRect();
+                    container.scrollIntoView({ block: 'center' });
+                    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                }""",
+                is_destination,
+            )
+            if not target:
+                return False
+            await page.mouse.click(target["x"], target["y"])
+            await asyncio.sleep(0.6)
+            return True
+        except Exception as e:
+            logger.warning(f"[type] 城市输入框聚焦失败: {e}")
+            return False
+
+    async def _click_city_option(self, page, text: str) -> bool:
+        """在可见的城市下拉选项中，点击文本精确匹配的选项（qunar qcbox）。
+
+        注意：qunar 下拉第一项常为聚合的"所有地点"，ArrowDown+Enter 会选错，
+        必须点击具体城市选项。使用 Playwright 真实鼠标点击（比 el.click() 可靠）。
+        返回是否成功点击。
+        """
+        try:
+            target = await page.evaluate(
+                """(city) => {
+                    const cands = document.querySelectorAll(
+                        '[role="option"], .qcbox-panel li, [class*="city"] li, [class*="suggest"] li, [class*="autocomplete"] li, li, a'
+                    );
+                    let best = null;
+                    for (const el of cands) {
+                        const t = (el.textContent || '').trim();
+                        const main = t.split(/[（(]/)[0].trim();
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0 && r.y > 0 && r.y < window.innerHeight &&
+                            (main === city || t === city)) {
+                            best = { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                            break;
+                        }
+                    }
+                    return best;
+                }""",
+                text,
+            )
+            if not target:
+                return False
+            await page.mouse.click(target["x"], target["y"])
+            await asyncio.sleep(0.8)
+            return True
+        except Exception as e:
+            logger.warning(f"[type] 点击城市选项失败: {e}")
+            return False
+
+    async def _find_city_input_selector(self, page, is_destination: bool):
+        """定位城市输入框，返回可用于 Playwright 定位的 CSS 选择器（无 id/name 时返回坐标）。"""
+        try:
+            return await page.evaluate(
+                """(isDest) => {
+                    const inputs = document.querySelectorAll('input');
+                    for (const el of inputs) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        const id = (el.id || '').toLowerCase();
+                        const name = (el.name || '').toLowerCase();
+                        const ph = (el.placeholder || '').toLowerCase();
+                        const dest = isDest && (
+                            name.includes('tocity') || name.includes('arrcity') ||
+                            id.includes('arrcity') || ph.includes('到达') || ph.includes('目的'));
+                        const dep = !isDest && (
+                            name.includes('fromcity') || name.includes('depcity') ||
+                            id.includes('depcity') || ph.includes('出发'));
+                        if (dest || dep) {
+                            const rect = el.getBoundingClientRect();
+                            const out = { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
+                            if (el.id) out.css = '#' + el.id.replace(/[^\\w-]/g, '');
+                            else if (el.name) out.css = 'input[name="' + el.name + '"]';
+                            return out;
+                        }
+                    }
+                    return null;
+                }""",
+                is_destination,
+            )
+        except Exception:
+            return None
+
+    async def _verify_city_value(self, page, is_destination: bool, city: str) -> str:
+        """读取城市输入框当前值，用于回读验证。"""
+        try:
+            return await page.evaluate(
+                """(isDest) => {
+                    const inputs = document.querySelectorAll('input');
+                    for (const el of inputs) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0) continue;
+                        const id = (el.id || '').toLowerCase();
+                        const name = (el.name || '').toLowerCase();
+                        const dest = isDest && (name.includes('tocity') || name.includes('arrcity') || id.includes('arrcity'));
+                        const dep = !isDest && (name.includes('fromcity') || name.includes('depcity') || id.includes('depcity'));
+                        if (dest || dep) return el.value || '';
+                    }
+                    return '';
+                }""",
+                is_destination,
+            )
+        except Exception:
+            return ""
+
+    async def _select_city_from_dropdown(
+        self, page, is_destination: bool, city: str
+    ) -> Optional[str]:
+        """【已验证有效】点开城市下拉，直接点下拉里的目标城市（不清空、不输入）。
+
+        对预填值和空值城市框都有效（qunar/同程均实测通过）。热门城市直接可选；
+        若目标不在热门列表则输入过滤后再点。返回回读值（成功时含目标城市），失败返回 None。
+        """
+        sel = await self._find_city_input_selector(page, is_destination)
+        if not sel:
+            logger.info(f"[type] 未定位到{'到达' if is_destination else '出发'}城市输入框")
+            return None
+
+        # 1. force-click 打开下拉（force=True 绕过 placeholder 浮层遮挡）
+        try:
+            if sel.get("css"):
+                await page.locator(sel["css"]).first.click(force=True, timeout=3000)
+            else:
+                await page.mouse.click(sel["x"], sel["y"])
+            await asyncio.sleep(1.2)
+        except Exception as e:
+            logger.warning(f"[type] 打开城市下拉失败: {e}")
+            return None
+
+        # 2. 直接点下拉里的目标城市（热门城市直接可选，最可靠）
+        if await self._click_city_option(page, city):
+            await asyncio.sleep(0.6)
+            readback = await self._verify_city_value(page, is_destination, city)
+            if city in readback:
+                return readback
+            logger.info(f"[type] 热门城市点击后回读='{readback}'，尝试输入过滤")
+
+        # 3. 目标不在热门列表 → 输入过滤 → 点过滤后的选项
+        try:
+            await page.keyboard.type(city)
+            await asyncio.sleep(1.0)
+        except Exception:
+            pass
+        if await self._click_city_option(page, city):
+            await asyncio.sleep(0.6)
+            readback = await self._verify_city_value(page, is_destination, city)
+            if city in readback:
+                return readback
+        return None
+
     async def _type(self, context: BrowserContext, element_description: str, text: str) -> ToolResult:
         """
         统一的输入操作。内部自动处理普通文本框和下拉选择器，agent 无需感知差异。
 
-        策略：日期→gui-plus；城市→gui-plus定位+键盘导航选下拉；其他→JS匹配→失败转gui-plus。
+        策略：日期→gui-plus；城市→点开下拉直接点目标城市（已验证最可靠），失败→gui-plus视觉兜底；
+        其他→JS匹配→失败转gui-plus。
         """
         try:
             page = await context.get_current_page()
@@ -1879,43 +2474,60 @@ Page content:
                     context, f"在{element_description}选择日期'{text}'，先点击日期输入框打开日历，再找到对应日期点击", "type"
                 )
 
-            # === 城市/目的地输入：统一走"gui-plus点击定位 + 键盘导航选下拉 + 回读验证" ===
+            # === 城市/目的地输入 ===
+            # 主策略（已验证有效）：点开下拉 → 直接点下拉里的目标城市（不清空、不输入）
+            # 对预填值和空值城市框都有效，qunar/同程实测通过
             if is_city or is_destination:
-                from app.llm import MULTIMODAL_MODELS
-                if self.llm.model in MULTIMODAL_MODELS:
-                    # gui-plus 定位点击
-                    logger.info(f"[type] 城市/目的地输入，gui-plus定位+键盘导航")
-                    vision_result = await self._execute_vision_action(
-                        context, f"点击{element_description}", "click"
-                    )
-                    if vision_result.error:
-                        return vision_result
-                else:
-                    logger.info(f"[type] 模型{self.llm.model}不支持图片，跳过gui-plus定位，在当前焦点输入")
-
-                # 全选 → 输入 → 键盘选下拉 → 回读验证
-                await page.keyboard.press("Control+a")
-                await asyncio.sleep(0.1)
-                await page.keyboard.type(text)
-
-                readback = await self._keyboard_select_dropdown(page, text)
-
+                logger.info(f"[type] 城市/目的地输入，主策略：点下拉选城市 '{text}'")
+                readback = await self._select_city_from_dropdown(page, is_destination, text)
                 if readback and text in readback:
-                    self._record_finding(f"已成功输入 {element_description} = {text}")
+                    self._record_finding(f"已选择 {element_description} = {text}")
                     self._reset_url_counter(page.url)
-                    return ToolResult(output=f"[type] 在 '{element_description}' 输入 '{text}' | ✓ 已验证: '{readback}'")
-                else:
-                    # 键盘一次不行，再试一次（有些网站下拉第一次不响应ArrowDown）
-                    logger.info(f"[type] 首次键盘导航未确认（回读='{readback}'），重试一次")
-                    readback = await self._keyboard_select_dropdown(page, text)
-                    if readback and text in readback:
-                        self._record_finding(f"已成功输入 {element_description} = {text}（重试后确认）")
-                        self._reset_url_counter(page.url)
-                        return ToolResult(output=f"[type] 在 '{element_description}' 输入 '{text}' | ✓ 已验证: '{readback}'（重试后确认）")
+                    return ToolResult(
+                        output=f"[type] 已选择 '{element_description}' = '{text}' | ✓ 点下拉验证: '{readback}'"
+                    )
 
-                # 键盘两次都失败，返回明确提示（不记录为成功）
+                # 检测是否触发模糊搜索跳转（qunar 按 Enter 选中"所有地点"）→ 返回搜索页
+                if "fuzzy_list" in page.url:
+                    logger.warning(f"[type] 触发模糊搜索跳转（URL={page.url[:80]}），返回搜索页")
+                    try:
+                        await page.go_back()
+                        await asyncio.sleep(1.0)
+                    except Exception:
+                        pass
+
+                # 主策略失败 → 回退 GUI-Plus 视觉点击下拉候选
+                # （OTA 城市选择器常为自定义浮层，ArrowDown/Enter 键盘导航无效，视觉可直接"看"到候选项坐标）
+                logger.info(f"[type] 键盘导航失败，回退 GUI-Plus 视觉点击下拉候选: '{text}'")
+                vision_result = await self._execute_vision_action(
+                    context,
+                    f"输入框已输入'{text}'，页面上应弹出候选下拉列表。"
+                    f"请点击候选列表中显示'{text}'的选项；若弹出的是全屏城市选择面板，则在面板中找到'{text}'并点击。"
+                    f"如果下拉/面板不可见，先点击输入框重新打开再选择。",
+                    "click",
+                )
+                if vision_result and not vision_result.error:
+                    # 视觉点击后回读验证
+                    await asyncio.sleep(0.6)
+                    vision_readback = await self._readback_active_input(page)
+                    if vision_readback and text in vision_readback:
+                        self._record_finding(f"已通过视觉选择 {element_description} = {text}")
+                        self._reset_url_counter(page.url)
+                        return ToolResult(
+                            output=f"[type] 在 '{element_description}' 输入 '{text}' | ✓ 视觉选择成功: '{vision_readback}'"
+                        )
+                    # 视觉点击已执行但回读未确认（可能已生效但焦点/回读不准），返回结果供 agent 用 extract_content 复核
+                    return ToolResult(
+                        output=f"[type] 已在 '{element_description}' 输入 '{text}'，GUI-Plus 视觉点击完成（回读='{vision_readback}'）。"
+                               f"建议 extract_content 确认当前表单状态。"
+                    )
+                logger.warning(
+                    f"[type] GUI-Plus 视觉选择下拉失败: {vision_result.error if vision_result else '无结果'}"
+                )
+
+                # 全部尝试失败，返回明确提示（不记录为成功）
                 return ToolResult(
-                    output=f"[type] 已在 '{element_description}' 输入 '{text}' 并用键盘导航选择下拉，但回读值为'{readback}'而非'{text}'。"
+                    output=f"[type] 已在 '{element_description}' 输入 '{text}' 并用键盘导航+视觉选择下拉，但回读值为'{readback}'而非'{text}'。"
                            f"⚠️ 当前网站的下拉选择器可能不是标准ARIA组件，请用以下方式之一补救：1) extract_content 查看当前表单状态 2) click 搜索按钮直接尝试搜索"
                 )
 
