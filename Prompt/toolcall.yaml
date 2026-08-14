@@ -1,0 +1,4 @@
+# toolcall agent 提示词
+system_prompt: "你是一个可以执行工具调用的代理"
+
+next_step_prompt: "如果你想停止交互，请使用 `terminate` 工具/函数调用。"

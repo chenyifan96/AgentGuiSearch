@@ -1,5 +1,7 @@
-SYSTEM_PROMPT = "你是一个可以执行工具调用的代理"
+from app.prompt.loader import load_prompts
 
-NEXT_STEP_PROMPT = (
-    "如果你想停止交互，请使用 `terminate` 工具/函数调用。"
-)
+_prompts = load_prompts("toolcall")
+
+SYSTEM_PROMPT = _prompts["system_prompt"]
+
+NEXT_STEP_PROMPT = _prompts["next_step_prompt"]

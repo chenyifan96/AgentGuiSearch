@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.llm import LLM
 from app.logger import logger
+from app.prompt.loader import load_prompts
 from app.sandbox.client import SANDBOX_CLIENT
 from app.schema import ROLE_TYPE, AgentState, Memory, Message
 
@@ -230,24 +231,18 @@ class BaseAgent(BaseModel, ABC):
                 user_request = msg.content
                 break
 
-        summary_prompt = f"""用户的问题：{user_request}
-
-任务已达到最大执行步数。请基于以下已收集到的信息，整理出一份简洁清晰的最终答案返回给用户。
-
-核心要求：
-- 如果信息包含用户问题的答案（如价格、航班），直接给出答案
-- **必须标注每一条数据的来源**：如果来自实时搜索结果（航司网站/OTA平台）标注"实时数据"，如果来自搜索引擎摘要/博客/百科标注"非实时参考数据"
-- 如果数据日期与用户需求日期不一致，明确说明（如"用户要8/1，但只查到7月的价格"）
-- 如果信息不足以完整回答，说明已查到的部分和缺失的部分，不要编造
-- 用中文回答，控制在200字以内
-
-已收集的信息：
-{chr(10).join(collected[-6:])}"""
+        # fallback 总结提示词（集中管理于 Prompt/agent_base.yaml）；用 replace 避免注入内容含 {} 时 format 崩溃
+        collected_data = chr(10).join(collected[-6:])
+        _summary_tpl = load_prompts("agent_base")["summary_prompt"]
+        summary_prompt = (
+            _summary_tpl.replace("{user_request}", user_request)
+            .replace("{collected_data}", collected_data)
+        )
 
         logger.info("Generating fallback summary from collected data...")
         summary = await self.llm.ask(
             messages=[{"role": "user", "content": summary_prompt}],
-            system_msgs=[{"role": "system", "content": "你是一个信息整理助手，负责把零散信息整理成清晰的最终答案。"}]
+            system_msgs=[{"role": "system", "content": load_prompts("agent_base")["organizer_system"]}]
         )
         return summary
 
@@ -260,8 +255,7 @@ class BaseAgent(BaseModel, ABC):
 
     def handle_stuck_state(self):
         """通过添加提示来改变策略，处理卡住状态"""
-        stuck_prompt = "\
-        观察到重复响应。请考虑新策略，避免重复已经尝试过的无效路径。"
+        stuck_prompt = load_prompts("agent_base")["stuck_prompt"]
         self.next_step_prompt = f"{stuck_prompt}\n{self.next_step_prompt}"
         logger.warning(f"Agent detected stuck state. Added prompt: {stuck_prompt}")
 

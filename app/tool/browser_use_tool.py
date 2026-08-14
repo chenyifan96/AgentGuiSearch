@@ -17,41 +17,13 @@ from pydantic_core.core_schema import ValidationInfo
 from app.config import config
 from app.llm import LLM
 from app.logger import logger
+from app.prompt.loader import load_prompts
 from app.tool.base import BaseTool, ToolResult
 from app.tool.web_search import WebSearch
 
 
-_BROWSER_DESCRIPTION = """\
-浏览器自动化工具，提供简洁的操作接口：
-
-## 核心操作（推荐使用）
-* vision_task: GUI-Plus 视觉代理一次性完成复杂表单填写/页面操作子任务 - 参数 goal 描述要完成的目标
-  示例: vision_task(goal="填写机票搜索表单：出发城市北京，到达城市上海，出发日期8月12日，然后点击搜索")
-  说明: 用于城市选择器等复杂组件，GUI-Plus 会循环截图并操作直到完成。优先使用它填整个表单。
-
-* click: 点击元素 - 参数 element_description 描述要点击的元素
-  示例: click(element_description="搜索按钮")
-  示例: click(element_description="1月30日")
-  示例: click(element_description="确认")
-
-* type: 输入文本 - 参数 element_description 描述输入框，text 为要输入的文本
-  示例: type(element_description="出发城市", text="上海")
-  示例: type(element_description="搜索框", text="机票")
-
-## 辅助操作
-* go_to_url: 导航到 URL
-* scroll_down/scroll_up: 滚动页面
-* send_keys: 发送按键（Enter、Escape 等）
-* wait: 等待秒数
-* go_back: 返回上一页
-* extract_content: 提取页面内容
-
-## 工作原理
-click 和 type 内部自动选择最佳策略：
-1. 优先通过 JavaScript 分析 HTML 定位元素
-2. 如果失败，自动使用视觉模型识别
-3. 自动处理下拉选项和页面变化
-"""
+# 工具描述（集中管理于 Prompt/browser_use.yaml）
+_BROWSER_DESCRIPTION = load_prompts("browser_use")["browser_description"]
 
 Context = TypeVar("Context")
 
@@ -663,21 +635,14 @@ class BrowserUseTool(BaseTool, Generic[Context]):
 
                     content = markdownify.markdownify(raw_html)
 
-                    prompt = f"""\
-Your task is to extract the content of the page. You will be given a page and a goal, and you should extract all relevant information around this goal from the page. If the goal is vague, summarize the page.
-
-CRITICAL RULES:
-- Only report information that ACTUALLY EXISTS in the page content below. NEVER fabricate, guess, or infer flight numbers, prices, dates, or times.
-- If the page does not contain the requested information, respond with an empty text field and explain what the page actually shows.
-- Pay attention to dates in the page - report them exactly as shown.
-
-Page URL: {page.url}
-Page title: {page_title}
-Extraction goal: {goal}
-
-Page content:
-{content[:max_content_length]}
-"""
+                    # 提取 prompt（集中管理于 Prompt/browser_use.yaml）；用 replace 避免页面内容含 {} 时 format 崩溃
+                    _extract_tpl = load_prompts("browser_use")["extract_prompt"]
+                    prompt = (
+                        _extract_tpl.replace("{page_url}", page.url)
+                        .replace("{page_title}", page_title)
+                        .replace("{goal}", goal)
+                        .replace("{page_content}", content[:max_content_length])
+                    )
                     messages = [{"role": "system", "content": prompt}]
 
                     # 定义提取函数模式
@@ -941,60 +906,8 @@ Page content:
             logger.info(f"[GUI-Plus] Screenshot saved: {screenshot_path}")
 
             # 2. 构建 GUI-Plus 的 system prompt
-            gui_plus_system_prompt = """## 1. 核心角色 (Core Role)
-你是一个顶级的AI视觉操作代理。你的任务是分析电脑屏幕截图，理解用户的指令，然后将任务分解为单一、精确的GUI原子操作。
-
-## 2. [CRITICAL] 坐标精确性要求
-- **仔细观察截图**：返回的坐标必须是目标元素的**实际中心位置**
-- **不要使用固定坐标**：每次都要根据截图中的实际元素位置来确定坐标
-- **输入框识别**：对于输入框，坐标应该是输入框内部的中心位置，通常在文字区域内
-- **验证坐标**：确保坐标点落在目标元素的边界内
-
-## 3. [CRITICAL] JSON Schema & 绝对规则
-你的输出**必须**是一个严格符合以下规则的JSON对象。**任何偏差都将导致失败**。
-- **[R1] 严格的JSON**: 你的回复**必须**是且**只能是**一个JSON对象。禁止在JSON代码块前后添加任何文本、注释或解释。
-- **[R2] 精确的Action值**: `action`字段的值**必须**是下列之一：`CLICK`, `TYPE`, `SCROLL`, `KEY_PRESS`, `FINISH`, `FAIL`。
-- **[R3] 严格的Parameters结构**: `parameters`对象的结构**必须**与所选Action定义的模板**完全一致**。
-
-## 4. 工具集 (Available Actions)
-
-### CLICK
-- **功能**: 单击屏幕上的元素。
-- **Parameters模板**:
-{"x": <integer>, "y": <integer>, "description": "<string: 描述你点击的是什么>"}
-
-### TYPE
-- **功能**: 先点击输入框，然后输入文本。必须提供输入框中心的坐标。
-- **重要**: x和y坐标必须是输入框内部文字区域的中心位置
-- **Parameters模板**:
-{"x": <integer>, "y": <integer>, "text": "<string>", "needs_enter": <boolean>, "description": "<string: 描述输入框>"}
-
-### SCROLL
-- **功能**: 滚动窗口。
-- **Parameters模板**:
-{"direction": "<'up' or 'down'>", "amount": "<'small', 'medium', or 'large'>"}
-
-### KEY_PRESS
-- **功能**: 按下功能键。
-- **Parameters模板**:
-{"key": "<string: e.g., 'enter', 'esc', 'alt+f4'>"}
-
-### FINISH
-- **功能**: 任务成功完成。
-- **Parameters模板**:
-{"message": "<string: 总结任务完成情况>"}
-
-### FAIL
-- **功能**: 任务无法完成。
-- **Parameters模板**:
-{"reason": "<string: 清晰解释失败原因>"}
-
-## 5. 重要提醒
-- 坐标必须根据截图中元素的**实际位置**来确定，不要使用固定值
-- 输入框的坐标应该是输入框**内部中心**的位置
-- 按钮的坐标应该是按钮**中心**的位置
-- 仔细观察截图，找到目标元素的边界，然后计算中心坐标
-"""
+            # GUI-Plus 操作代理提示词（集中管理于 Prompt/browser_use.yaml）
+            gui_plus_system_prompt = load_prompts("browser_use")["gui_plus_op"]
 
             # 3. 调用 GUI-Plus 模型
             # 使用配置中的 API key 和 base_url
@@ -1525,20 +1438,8 @@ Page content:
             api_key=api_key, base_url="https://dashscope.aliyuncs.com/compatible-mode/v1"
         )
 
-        driver_prompt = (
-            "你是一个顶级的AI视觉操作代理，负责在一个网页上完成给定的任务。\n"
-            "每次你会收到当前页面的截图以及任务描述。请观察截图，决定下一步操作。\n"
-            "你只能返回一个 JSON 对象，格式：\n"
-            '{"action": "<CLICK|TYPE|SCROLL|KEY_PRESS|FINISH|FAIL>", "parameters": {...}, "thought": "<一句话思考>"}\n'
-            "动作说明：\n"
-            '- CLICK: {"x": <整数>, "y": <整数>, "description": "<点了什么>"}\n'
-            '- TYPE: {"x": <整数>, "y": <整数>, "text": "<文字>", "needs_enter": <bool>}。先点击输入框再输入。\n'
-            '- SCROLL: {"direction": "up|down", "amount": "small|medium|large"}\n'
-            '- KEY_PRESS: {"key": "<Enter|Escape|...>"}\n'
-            '- FINISH: {"message": "<总结>"}。仅当任务目标全部达成、表单已正确填好时使用。\n'
-            '- FAIL: {"reason": "<失败原因>"}。仅当任务确定无法完成时使用。\n'
-            "要求：坐标必须是目标元素的实际中心位置；不要用固定坐标，每次根据截图判断。"
-        )
+        # vision_task 驾驶提示词（集中管理于 Prompt/browser_use.yaml）
+        driver_prompt = load_prompts("browser_use")["gui_plus_driver"]
 
         messages = [{"role": "system", "content": driver_prompt}]
         consecutive_scrolls = 0
@@ -1697,20 +1598,8 @@ Page content:
             logger.info(f"[GUI-Plus Vision] Screenshot saved: {screenshot_path}")
 
             # 构建视觉分析专用 system prompt
-            analysis_system_prompt = """## 1. 核心角色
-你是一个顶级的AI视觉分析代理。你的任务是分析网页截图，提取用户关心的信息。
-
-## 2. 输出要求
-请用中文详细描述截图中与用户需求相关的所有内容：
-- 页面上的文字、数字、价格等具体信息
-- 表格、列表等结构化数据的内容
-- 按钮、输入框、链接等交互元素
-- 页面的整体状态（正常/空白/错误/被拦截）
-
-## 3. 重要规则
-- 如果页面是空白页、显示"whaleguard block"、"访问被拒绝"、"Access Denied"等，请明确说"页面被反爬拦截"
-- 如果页面正常加载但没找到用户要的信息，请说明页面上实际有什么
-- 如果找到了相关信息，请尽可能详细地列出具体内容"""
+            # GUI-Plus 视觉分析提示词（集中管理于 Prompt/browser_use.yaml）
+            analysis_system_prompt = load_prompts("browser_use")["gui_plus_analyze"]
 
             api_key = os.getenv("DASHSCOPE_API_KEY") or config.llm.get("default", {}).get("api_key", "")
             base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -1830,18 +1719,16 @@ Page content:
                 for e in elements_info
             ])
 
-            prompt = f"""根据用户描述找到最匹配的元素。
-
-用户描述: {element_description}
-
-页面元素:
-{elements_text}
-
-请返回最匹配的元素索引（只返回数字，如: 5）。如果没有找到匹配的元素，返回 -1。"""
+            # 元素匹配 prompt（集中管理于 Prompt/browser_use.yaml）；用 replace 避免元素文本含 {} 时 format 崩溃
+            _match_tpl = load_prompts("browser_use")["element_matcher_prompt"]
+            prompt = (
+                _match_tpl.replace("{element_description}", element_description)
+                .replace("{elements_text}", elements_text)
+            )
 
             response = await self.llm.ask(
                 messages=[{"role": "user", "content": prompt}],
-                system_msgs=[{"role": "system", "content": "你是一个精确的页面元素匹配器。只返回元素索引数字。"}]
+                system_msgs=[{"role": "system", "content": load_prompts("browser_use")["element_matcher_system"]}]
             )
 
             # 解析索引
@@ -1943,18 +1830,16 @@ Page content:
                 for i in inputs_info
             ])
 
-            prompt = f"""根据用户描述找到最匹配的输入框。
-
-用户描述: {element_description}
-
-输入框列表:
-{inputs_text}
-
-请返回最匹配的输入框索引（只返回数字，如: 0）。如果没有找到匹配的输入框，返回 -1。"""
+            # 输入框匹配 prompt（集中管理于 Prompt/browser_use.yaml）；用 replace 避免输入框列表含 {} 时 format 崩溃
+            _input_tpl = load_prompts("browser_use")["input_matcher_prompt"]
+            prompt = (
+                _input_tpl.replace("{element_description}", element_description)
+                .replace("{inputs_text}", inputs_text)
+            )
 
             response = await self.llm.ask(
                 messages=[{"role": "user", "content": prompt}],
-                system_msgs=[{"role": "system", "content": "你是一个精确的页面元素匹配器。只返回元素索引数字。"}]
+                system_msgs=[{"role": "system", "content": load_prompts("browser_use")["element_matcher_system"]}]
             )
 
             # 解析索引
@@ -2599,7 +2484,7 @@ Page content:
                     response = await asyncio.wait_for(
                         self.llm.ask(
                             messages=[{"role": "user", "content": prompt}],
-                            system_msgs=[{"role": "system", "content": "你是一个精确的页面元素匹配器。只返回元素索引数字。"}]
+                            system_msgs=[{"role": "system", "content": load_prompts("browser_use")["element_matcher_system"]}]
                         ),
                         timeout=10
                     )
