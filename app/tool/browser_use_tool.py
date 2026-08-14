@@ -783,23 +783,40 @@ Page content:
                         text_len = len(str(extracted_text).strip()) if extracted_text else 0
                         is_too_short = text_len < 30
 
-                        # 包含否定语义：即使文本不短，但明确说"没有"的也触发视觉
+                        # 包含否定语义：只有文本明确表示"无结果/查询失败"时才触发视觉。
+                        # ⚠️ 不能用单字"无"/"未"——结果页正常航班文本常含"无票/无餐食/未显示"，
+                        # 会导致含具体价格的提取被整条误杀。
                         has_negation = any(kw in extracted_str for kw in [
-                            "没有", "无法", "未", "暂无", "不存在", "无"
+                            "没有查询到", "未查询到", "没有找到任何", "未找到任何",
+                            "没有航班信息", "无航班信息", "没有搜索结果", "暂无结果",
+                            "无法获取", "未能获取", "查询失败", "没有显示结果"
                         ])
 
                         if is_blocked or is_too_short or has_negation:
                             logger.info(f"[extract] 文本提取结果无效（blocked={is_blocked}, short={is_too_short}, negation={has_negation}），切换到 GUI-Plus 视觉分析...")
                             vision_result = await self._vision_analyze(context, goal)
                             if vision_result and not vision_result.error:
+                                # 视觉分析结果上也附加已发现的价格（_maybe_record_prices 在 _vision_analyze 内已调用）
+                                price_notes = [f for f in self._findings if "发现价格" in f or "¥" in f]
+                                if price_notes and vision_result.output:
+                                    vision_result.output = (
+                                        vision_result.output
+                                        + "\n\n已提取到的价格信息：\n"
+                                        + "\n".join(f"- {f}" for f in price_notes)
+                                    )
                                 return vision_result
                             logger.warning(f"[extract] GUI-Plus 视觉分析也失败，返回原始文本提取结果")
 
                         # 有效提取：记录价格发现
                         self._maybe_record_prices(str(extracted_content), page.url)
 
+                        # 附加已发现的价格（让 agent 明确看到具体价格，避免最终答案空洞）
+                        price_notes = [f for f in self._findings if "发现价格" in f or "¥" in f]
+                        extra = ""
+                        if price_notes:
+                            extra = "\n\n已提取到的价格信息：\n" + "\n".join(f"- {f}" for f in price_notes)
                         return ToolResult(
-                            output=f"Extracted from page:\n{extracted_content}\n"
+                            output=f"Extracted from page:\n{extracted_content}\n{extra}"
                         )
 
                     # LLM 没有返回 tool_calls，也尝试视觉分析
