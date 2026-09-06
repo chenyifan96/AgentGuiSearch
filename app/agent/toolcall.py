@@ -14,6 +14,11 @@ from app.tool import CreateChatCompletion, Terminate, ToolCollection
 
 TOOL_CALL_REQUIRED = "需要工具调用但未提供"
 
+# 上下文瘦身：tool 消息保留最近 MAX_FULL_TOOL_RESULTS 条完整，更早的截断至 TOOL_RESULT_TRUNCATE 字符
+# （38 步实测累计 50 万 token，主因是旧 ToolResult 全量随每轮重发）
+MAX_FULL_TOOL_RESULTS = 5
+TOOL_RESULT_TRUNCATE = 300
+
 
 class ToolCallAgent(ReActAgent):
     """用于处理工具/函数调用的基础 agent 类，具有增强的抽象能力"""
@@ -36,6 +41,32 @@ class ToolCallAgent(ReActAgent):
     max_steps: int = 30
     max_observe: Optional[Union[int, bool]] = None
 
+    def _trim_old_tool_results(self, messages: List[Message]) -> List[Message]:
+        """上下文瘦身（只读视图）：仅保留最近 MAX_FULL_TOOL_RESULTS 条工具结果的完整内容，
+        更早的 tool 消息截断至 TOOL_RESULT_TRUNCATE 字符并丢弃截图。
+
+        只影响传给 LLM 的消息副本，self.memory 保持完整——最终总结仍可见全量历史。
+        """
+        tool_indices = [i for i, m in enumerate(messages) if m.role == "tool"]
+        keep_full = set(tool_indices[-MAX_FULL_TOOL_RESULTS:])
+        trimmed = []
+        for i, m in enumerate(messages):
+            if m.role == "tool" and i not in keep_full:
+                content = m.content or ""
+                if len(content) > TOOL_RESULT_TRUNCATE or m.base64_image:
+                    m = m.model_copy(
+                        update={
+                            "content": (
+                                content[:TOOL_RESULT_TRUNCATE] + "\n…[已截断]"
+                                if len(content) > TOOL_RESULT_TRUNCATE
+                                else content
+                            ),
+                            "base64_image": None,
+                        }
+                    )
+            trimmed.append(m)
+        return trimmed
+
     async def think(self) -> bool:
         """处理当前状态并使用工具决定下一步行动"""
         if self.next_step_prompt:
@@ -43,9 +74,9 @@ class ToolCallAgent(ReActAgent):
             self.messages += [user_msg]
 
         try:
-            # 获取带有工具选项的响应
+            # 获取带有工具选项的响应（旧工具结果已截断，防止上下文膨胀）
             response = await self.llm.ask_tool(
-                messages=self.messages,
+                messages=self._trim_old_tool_results(self.messages),
                 system_msgs=(
                     [Message.system_message(self.system_prompt)]
                     if self.system_prompt

@@ -1,3 +1,4 @@
+import json
 import re
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
@@ -169,6 +170,21 @@ class BaseAgent(BaseModel, ABC):
 
     def _extract_final_answer(self) -> str:
         """从 memory 中提取最终答案：简洁的助理总结 + 格式化的价格发现。"""
+        # 0. 优先取 terminate 调用显式携带的最终答案（用户视角、由 LLM 撰写，
+        #    避免兜底抓"最后一条思考消息"时泄露"根据规则/现在整理"等内部措辞）
+        for msg in reversed(self.memory.messages):
+            if msg.role == "assistant" and msg.tool_calls:
+                for tc in msg.tool_calls:
+                    if tc.function and tc.function.name == "terminate":
+                        try:
+                            args = json.loads(tc.function.arguments or "{}")
+                        except json.JSONDecodeError:
+                            args = {}
+                        answer = (args.get("result") or "").strip()
+                        if answer:
+                            return answer
+                        break  # 最近一次 terminate 没带答案 → 走兜底
+
         # 1. 找最后一条有实质内容的 assistant 消息作为总结
         last_assistant = ""
         for msg in reversed(self.memory.messages):
@@ -177,23 +193,23 @@ class BaseAgent(BaseModel, ABC):
                 break
 
         # 2. 从工具结果中提取结构化的价格发现（只取简洁的价格行，不取原始文本）
-        price_lines = []
+        date_price_lines = []  # "09-20 周日：¥350" 这类带日期的，优先
+        isolated_prices = []   # 孤立 "¥350"（无日期组合时才兜底用，避免末尾突兀）
         seen = set()
         for msg in reversed(self.memory.messages):
             if msg.role == "tool" and msg.content:
-                # 提取 "发现价格 X（来源: Y）" 或 "08-01 周六：¥620" 这类紧凑价格信息
                 for match in re.findall(r'(?:发现价格\s+)?(?:\d{2}[-/月]\d{2}日?[^\n]{0,30}?¥\s*\d[\d,]*)', msg.content):
                     clean = match.strip()
                     if clean not in seen and len(clean) > 3:
                         seen.add(clean)
-                        price_lines.append(clean)
-                # 也提取 "¥620" 孤立的
+                        date_price_lines.append(clean)
                 for match in re.findall(r'¥\s*\d[\d,]*', msg.content):
                     if match not in seen:
                         seen.add(match)
-                        price_lines.append(match)
-            if len(price_lines) >= 10:
+                        isolated_prices.append(match)
+            if len(date_price_lines) >= 10:
                 break
+        price_lines = date_price_lines[:8] or isolated_prices[:3]
 
         # 3. 组装：简洁总结 + 价格列表
         if price_lines:

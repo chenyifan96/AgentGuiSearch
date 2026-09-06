@@ -62,7 +62,7 @@ class BrowserContextHelper:
             if pixels_below > 0:
                 content_below_info = f" ({pixels_below} pixels)"
 
-            # 调试信息：只显示 URL（不发送元素索引，完全依赖 vision_click/vision_type）
+            # 调试信息：只显示 URL（不发送元素索引，操作交给 click/type/vision_task 工具）
             logger.info(f"[browser] URL: {browser_state.get('url', 'N/A')}")
             logger.info(f"[browser] Title: {browser_state.get('title', 'N/A')}")
             if self._current_base64_image:

@@ -13,7 +13,7 @@ A heavily customized fork of **OpenManus** (a general-purpose LLM agent framewor
 - `python run_flow.py` — multi-agent planning flow (`app/flow/planning.py`)
 - `python run_mcp.py` — MCP-agent variant; `python run_mcp_server.py` / `app/mcp/` are the MCP server
 - `python sandbox_main.py` — SandboxManus variant (`app/agent/sandbox_agent.py`, Docker sandbox)
-- Root-level `test_*.py` scripts (`test_vision_mode.py`, `test_smart_mode.py`, `test_direct_click.py`, …) are **standalone asyncio scripts**, not pytest tests — run directly with `python test_<name>.py`. They exercise `BrowserUseTool` actions against the Ctrip flights page.
+- Root-level `test_*.py` scripts (`test_simple_actions.py`, `test_date_picker.py`) are **standalone asyncio scripts**, not pytest tests — run directly with `python test_<name>.py`. They exercise `BrowserUseTool` actions.
 - Real pytest tests live in `tests/` (currently only `tests/sandbox/`): `pytest tests/`
 
 ## Setup
@@ -26,14 +26,14 @@ A heavily customized fork of **OpenManus** (a general-purpose LLM agent framewor
 
 ### Agent core (upstream OpenManus)
 
-`app/agent/base.py` is the agent loop (`run` → `think`/`act`). `toolcall.py` (`ToolCallAgent`) is the function-calling loop used by most agents. `app/llm.py` wraps the OpenAI-compatible client and gates image support on `MULTIMODAL_MODELS`/`REASONING_MODELS` lists. `app/schema.py` defines `Message`/`ToolCall`/`ToolResult`. Prompts live in `app/prompt/`.
+`app/agent/base.py` is the agent loop (`run` → `think`/`act`). `toolcall.py` (`ToolCallAgent`) is the function-calling loop used by most agents. `app/llm.py` wraps the OpenAI-compatible client and gates image support on `MULTIMODAL_MODELS`/`REASONING_MODELS` lists. `app/schema.py` defines `Message`/`ToolCall`/`ToolResult`. Prompt **content** lives in root-level `Prompt/*.yaml` (see `Prompt/README.md`); `app/prompt/*.py` are thin wrappers that load it via `app/prompt/loader.py` (cached per process — restart to pick up edits).
 
 ### The GUI automation layer (the point of this fork)
 
 `app/tool/browser_use_tool.py` (≈110 KB) wraps `browser-use`'s `BrowserUseTool` with custom actions. This is the most-changed file; new actions are dispatched inside `execute()` and fall into three tiers:
 
-- **`smart_click` / `smart_input`** — run JS in the page to collect visible interactive elements (rect/text/class/id), ask the configured LLM to pick the matching element index, then Playwright-mouse-click its center. Fall back to vision on failure.
-- **`vision_click` / `vision_type`** — screenshot the viewport, send it to the Alibaba **GUI-Plus** vision model (`model="gui-plus"` at `https://dashscope.aliyuncs.com/compatible-mode/v1`, via `AsyncOpenAI`), parse the returned JSON (`CLICK`/`TYPE`/`SCROLL`/`KEY_PRESS`/`FINISH`/`FAIL` with pixel coordinates), execute it. This is the mechanism for complex widgets like date pickers, which HTML extraction can't handle.
+- **`click` / `type`** — smart routing (`_click`/`_type`): run JS in the page to collect visible interactive elements (rect/text/class/id), ask the configured LLM to pick the matching element index (`_execute_smart_click`/`_execute_smart_input`), then Playwright-mouse-click its center. Date-like descriptions skip straight to the vision model (Playwright partial text match is unreliable on calendars); search buttons try `_click_submit_button` first; other failures fall back to vision.
+- **`vision_task`** — hands a multi-step sub-goal to the Alibaba **GUI-Plus** vision model (`model="gui-plus"` at `https://dashscope.aliyuncs.com/compatible-mode/v1`, via `AsyncOpenAI`), which drives the page screenshot-by-screenshot: each viewport screenshot goes to the model with the instruction, the returned JSON action (`CLICK`/`TYPE`/`SCROLL`/`KEY_PRESS`/`FINISH`/`FAIL` with pixel coordinates) is parsed (with regex repair for malformed JSON) and executed. This is the mechanism for complex widgets like date pickers, which HTML extraction can't handle.
 - **Standard browser-use actions** — `go_to_url`, `click_element`, `input_text`, `extract_content`, `scroll_*`, `send_keys`, `select_dropdown_option`, `switch_tab`, etc.
 
 Important behaviors in `browser_use_tool.py`:
@@ -42,9 +42,9 @@ Important behaviors in `browser_use_tool.py`:
 - `get_current_state(lightweight=True)` is the default state feed — returns URL/title/interactive elements **without** full-page screenshot (fast). Screenshots are taken on demand by vision actions.
 - Screenshots and HTML dumps are written to `debug_html/` (thousands of files — ignore it; it's generated output).
 
-### Vision-model switching
+### Vision-model usage
 
-`app/agent/manus.py` overrides `think()`: while the browser tool is available it injects current browser state into the next-step prompt via `BrowserContextHelper` (`app/agent/browser.py`), and when screenshots (`base64_image`) appear in recent messages it temporarily swaps `self.llm` to the `vision` LLM, restoring the fast model once browser activity stops. Keep this state machine in mind when touching `think()`.
+`app/agent/manus.py` overrides `think()`: while the browser tool is available it injects current browser state into the next-step prompt via `BrowserContextHelper` (`app/agent/browser.py`) — URL/title and a progress note only; the helper deliberately drops screenshots and element indices from the prompt. Vision is NOT done by swapping the agent's `self.llm` to the `vision` LLM anymore: `browser_use_tool.py` calls GUI-Plus directly through its own `AsyncOpenAI` client, and the agent always runs on the fast model. (Some legacy swap/restore code remains in `think()` but never triggers.)
 
 ### Config
 
@@ -56,4 +56,4 @@ Important behaviors in `browser_use_tool.py`:
 - Formatting is enforced by pre-commit (`black`, `isort`, `autoflake`, `trailing-whitespace`, `end-of-file-fixer`): `pre-commit run --all-files`.
 - Target Python 3.12 (`.python-version`); macOS environment, browsers run headed (`headless = false`).
 - `workspace/` is the agent's working directory for generated files.
-- This directory is **not** a git repo (no `.git`) even though `.github/` and `.gitignore` are present.
+- This directory is a git repo (GitHub remote `chenyifan96/AgentGuiSearch`); day-to-day work happens on `main`.
