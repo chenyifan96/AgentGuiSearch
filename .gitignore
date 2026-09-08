@@ -11,6 +11,9 @@ workspace/
 # GUI 调试产物（截图 / HTML dump）
 debug_html/
 
+# 评测报告产物
+eval/reports/
+
 # GUI 测试用的本地截图
 携程页面.png
 

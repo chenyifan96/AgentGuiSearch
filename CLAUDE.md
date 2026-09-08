@@ -12,9 +12,10 @@ A heavily customized fork of **OpenManus** (a general-purpose LLM agent framewor
 - `python app.py` — FastAPI web UI (runs Manus with SSE streaming to `static/` + `templates/`, opens `http://localhost:5172`)
 - `python run_flow.py` — multi-agent planning flow (`app/flow/planning.py`)
 - `python run_mcp.py` — MCP-agent variant; `python run_mcp_server.py` / `app/mcp/` are the MCP server
+- `python eval/run_eval.py [--cases id1,id2] [--dry-run]` — end-to-end eval harness: runs real flight-query cases from `eval/cases.yaml`, auto-scores them (`eval/judge.py`, unit-tested in `tests/eval/`), writes reports to `eval/reports/` (gitignored). See `eval/README.md`
 - `python sandbox_main.py` — SandboxManus variant (`app/agent/sandbox_agent.py`, Docker sandbox)
 - Root-level `test_*.py` scripts (`test_simple_actions.py`, `test_date_picker.py`) are **standalone asyncio scripts**, not pytest tests — run directly with `python test_<name>.py`. They exercise `BrowserUseTool` actions.
-- Real pytest tests live in `tests/` (currently only `tests/sandbox/`): `pytest tests/`
+- Real pytest tests live in `tests/` (`tests/sandbox/` and the eval-judge unit tests in `tests/eval/`): `pytest tests/`
 
 ## Setup
 

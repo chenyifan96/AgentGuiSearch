@@ -83,6 +83,7 @@ python app.py
 | `python run_flow.py` | 多 Agent 规划流程（PlanningFlow） |
 | `python run_mcp.py` | 以 MCP 协议运行 Agent |
 | `python sandbox_main.py` | Docker 沙箱版 Agent（`app/agent/sandbox_agent.py`） |
+| `python eval/run_eval.py` | 端到端评测：真实跑机票查询用例并自动判分出报告（见 `eval/README.md`） |
 
 ## GUI 自动化测试脚本
 

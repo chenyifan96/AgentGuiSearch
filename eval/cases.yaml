@@ -1,0 +1,45 @@
+# AgentGuiSearch 端到端评测用例集
+#
+# 目标日期用 date_offset_days（距运行日的天数）表达，运行时计算绝对日期，
+# 用例永不过期。prompt 默认渲染为"查询{日期}{dep}到{arr}的机票"；
+# explicit_year: true 时日期带完整年份（跨年用例必须，否则 agent 按当年
+# 推断会得到过去日期）。也可用 prompt_template 完全自定义（支持
+# {date}/{date_cn}/{date_full}/{dep}/{arr} 占位符）。
+
+defaults:
+  max_steps: 12 # 单用例步数预算（超出记 steps_ok=false）
+  max_tokens: 100000 # 单用例 token 预算（主 LLM 输入+输出，不含 GUI-Plus 视觉调用）
+  gap_seconds: 180 # 用例间隔（秒），防 qunar 限流
+
+cases:
+  - id: near-week
+    description: 一周内出行（当月日期，日历无需翻页）
+    date_offset_days: 5
+    dep: 北京
+    arr: 杭州
+
+  - id: next-month
+    description: 跨月日期（测日历 +1M 追加列翻页）
+    date_offset_days: 35
+    dep: 北京
+    arr: 昆明
+
+  - id: far-future
+    description: 远期日期（两个月后，多次翻页）
+    date_offset_days: 65
+    dep: 上海
+    arr: 成都
+
+  - id: cross-year
+    description: 跨年日期（显式年份，明年 1 月）
+    date_offset_days: 130
+    dep: 上海
+    arr: 三亚
+    explicit_year: true
+
+  - id: colloquial
+    description: 口语化表达（测日期解析与表单填写鲁棒性）
+    prompt_template: "帮我看看{date_cn}{dep}飞{arr}的机票多少钱"
+    date_offset_days: 20
+    dep: 北京
+    arr: 西安
