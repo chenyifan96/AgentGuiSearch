@@ -127,6 +127,7 @@ async def run_case(case: dict, defaults: dict) -> dict:
         tokens=record["tokens"],
         max_steps=int(defaults.get("max_steps", 12)),
         max_tokens=int(defaults.get("max_tokens", 100000)),
+        allow_no_price=bool(case.get("allow_no_price", False)),
     )
     return record
 
@@ -169,6 +170,8 @@ def render_report(records: list, meta: dict) -> str:
         ]
         if v["fail_reasons"]:
             lines.append(f"- 失败项：{', '.join(v['fail_reasons'])}")
+        if v.get("no_data"):
+            lines.append("- 判定说明：目标日期未开售，按 allow_no_price 规则豁免价格项")
         if r["error"]:
             lines.append(f"- 异常：{r['error']}")
         lines += ["", "最终答案：", "", "```", r["answer"] or "（空）", "```", ""]

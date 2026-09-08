@@ -2040,6 +2040,33 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             logger.warning(f"[click] 搜索按钮点击失败: {e}")
             return None
 
+    async def _wait_for_search_results(self, page, timeout: float = 12.0) -> str:
+        """搜索跳转后轮询等待结果页终态，返回 'price' | 'empty' | 'timeout'。
+
+        航班列表/价格日历是 JS 动态加载：跳转刚完成时页面只有导航栏，
+        agent 下一步 extract 必然扑空（实测要多花 2-3 步空转重试）。
+        终态二选一：出现价格（¥/￥/N元）或明确空结果（暂无/无符合/请重新搜索）。
+        等待发生在工具调用内部，不消耗 agent 步数。
+        """
+        js = """
+            () => {
+                const t = (document.body && document.body.innerText) || '';
+                if (/[¥￥]/.test(t) || /\\d+\\s*元/.test(t)) return 'price';
+                if (/暂无|无符合|请重新搜索/.test(t)) return 'empty';
+                return '';
+            }
+        """
+        deadline = asyncio.get_event_loop().time() + timeout
+        while asyncio.get_event_loop().time() < deadline:
+            try:
+                state = await page.evaluate(js)
+            except Exception:
+                state = ""  # 跳转中间态 evaluate 可能失败，继续等
+            if state:
+                return state
+            await asyncio.sleep(0.5)
+        return "timeout"
+
     async def _click(self, context: BrowserContext, element_description: str) -> ToolResult:
         """
         简化的点击操作，自动选择最佳策略：
@@ -2132,8 +2159,16 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     url_after = page.url
                     if url_after != url_before:
                         logger.info(f"[click] 搜索按钮点击触发跳转: {url_before[:50]} → {url_after[:50]}")
+                        # 结果页动态加载：等到出现价格或明确空结果再返回，避免下一步 extract 扑空
+                        state = await self._wait_for_search_results(page)
+                        note = {
+                            "price": "页面已就绪：检测到价格信息，可直接 extract_content",
+                            "empty": "页面已就绪：显示暂无结果（该日期可能未开售），可 extract 或查价格日历确认",
+                            "timeout": "等待12s未见价格或空结果标记，页面可能仍在加载",
+                        }[state]
+                        logger.info(f"[click] 结果页等待终态: {state}")
                         return ToolResult(
-                            output=f"[click] 成功点击搜索按钮并触发跳转: {url_after[:80]}"
+                            output=f"[click] 成功点击搜索按钮并触发跳转: {url_after[:80]}\n{note}"
                         )
                     logger.info(f"[click] 已点击搜索按钮元素，但 URL 未变化（可能弹窗或需等待）")
                     return ToolResult(

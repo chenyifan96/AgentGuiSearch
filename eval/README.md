@@ -23,7 +23,7 @@ pytest tests/eval/ -q                        # 判分逻辑单元测试（无网
 | `near-week` | 当月日期，日历无需翻页 |
 | `next-month` | 跨月（测 qunar 日历 +1M 追加列） |
 | `far-future` | 两个月后（多次翻页） |
-| `cross-year` | 明年 1 月（显式年份） |
+| `cross-year` | 明年 1 月（显式年份；远期通常未开售，`allow_no_price: true`） |
 | `colloquial` | 口语化表达（测日期解析鲁棒性） |
 
 ## 判分标准（judge.py）
@@ -34,7 +34,7 @@ pytest tests/eval/ -q                        # 判分逻辑单元测试（无网
 |---|---|
 | `has_answer` | terminate 给出实质答案（排除兜底文案/步数拼接） |
 | `date_correct` | 目标日期（9月20日 / 09-20 / 2026-09-20 等写法归一化）出现在答案中 |
-| `price_present` | 答案含具体价格（¥350 / 350元） |
+| `price_present` | 答案含具体价格（¥350 / 350元）。`allow_no_price: true` 的用例：日期正确且明确说明未开售/暂无时豁免（远期未开售，价格客观不存在） |
 
 **质量三项用于分层**（`status: full > pass > fail`）：
 

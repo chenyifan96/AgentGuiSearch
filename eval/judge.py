@@ -5,7 +5,8 @@
 核心三项决定用例是否通过：
 1. has_answer      terminate 给出了实质答案（非兜底文案/步数拼接）
 2. date_correct    目标日期出现在答案中
-3. price_present   答案中含具体价格
+3. price_present   答案中含具体价格（allow_no_price 用例：日期正确且明确
+                   说明未开售/暂无时可豁免，见 judge_case）
 
 质量三项用于分层（不影响通过与否）：
 4. first_line_direct   第一行直接给出"目标日期 + 价格"
@@ -23,6 +24,10 @@ _FALLBACK_MARKERS = (
     "任务已结束，但未收集到有效数据",
     "No steps executed",
 )
+
+# 未开售/无数据说明标记：allow_no_price 用例豁免价格项的依据
+# （远期日期航司未开售，价格客观不存在；样本取自 2026-09-08 cross-year 真实运行答案）
+_NO_DATA_MARKERS = ("暂无符合", "未开售", "尚未开售", "尚未开放售票", "尚未放出", "未放出")
 
 
 def extract_dates(text: str) -> List[Tuple[int, int]]:
@@ -94,13 +99,20 @@ def judge_case(
     tokens: Optional[int] = None,
     max_steps: int = 12,
     max_tokens: int = 100000,
+    allow_no_price: bool = False,
 ) -> dict:
-    """对单个用例判分。返回 {status, passed, checks, fail_reasons}。
+    """对单个用例判分。返回 {status, passed, checks, fail_reasons, no_data}。
 
     steps/tokens 传 None 表示该项未采集（判分跳过，不影响 status）。
+    allow_no_price=True：答案含正确目标日期且明确说明未开售/暂无
+    （_NO_DATA_MARKERS）时豁免 price_present——用于远期未开售用例。
     """
     target = (target_month, target_day)
     first = get_first_line(answer)
+    # 未开售豁免：必须日期匹配 + 明确说明，二者缺一不可
+    no_data = allow_no_price and target in extract_dates(answer) and any(
+        m in answer for m in _NO_DATA_MARKERS
+    )
     checks = {
         "has_answer": has_real_answer(answer),
         "date_correct": target in extract_dates(answer),
@@ -110,7 +122,9 @@ def judge_case(
         "steps_ok": None if steps is None else steps <= max_steps,
         "tokens_ok": None if tokens is None else tokens <= max_tokens,
     }
-    core = checks["has_answer"] and checks["date_correct"] and checks["price_present"]
+    core = checks["has_answer"] and checks["date_correct"] and (
+        checks["price_present"] or no_data
+    )
     # 质量项里 None（未采集）不拖累 full 判定，只有明确 False 才算未达标
     quality_ok = all(v is not False for v in checks.values())
 
@@ -124,11 +138,12 @@ def judge_case(
     fail_reasons = [
         k
         for k in ("has_answer", "date_correct", "price_present")
-        if not checks[k]
+        if not checks[k] and not (k == "price_present" and no_data)
     ]
     return {
         "status": status,
         "passed": core,
         "checks": checks,
         "fail_reasons": fail_reasons,
+        "no_data": no_data,
     }

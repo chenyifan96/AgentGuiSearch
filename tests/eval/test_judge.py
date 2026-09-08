@@ -105,3 +105,33 @@ class TestJudgeCase:
         assert v["passed"] is True
         assert v["checks"]["first_line_direct"] is False
         assert v["status"] == "pass"
+
+
+# 黄金样本取自 2026-09-08 cross-year 真实运行答案（远期未开售，无价格可提取）
+NO_DATA = (
+    "2027年1月16日 上海→三亚 机票查询结果：\n"
+    "**去哪儿网**：搜索后显示\"暂无符合条件的机票信息，请重新搜索\"。\n"
+    "**原因分析**：国内航空公司通常只提前3-6个月开售机票，目前该日期的航班可能尚未开放售票，"
+    "建议过一段时间再查询。"
+)
+
+
+class TestNoDataExemption:
+    def test_exempt_when_allowed(self):
+        # allow_no_price + 日期正确 + 明确未开售说明 → 豁免价格项
+        v = judge_case(1, 16, NO_DATA, allow_no_price=True)
+        assert v["passed"] is True
+        assert v["no_data"] is True
+        assert "price_present" not in v["fail_reasons"]
+
+    def test_still_fails_when_disabled(self):
+        # 默认（不豁免）：同样答案必须挂——防止豁免逻辑意外泄漏到普通用例
+        v = judge_case(1, 16, NO_DATA)
+        assert v["passed"] is False
+        assert "price_present" in v["fail_reasons"]
+
+    def test_exempt_requires_date_match(self):
+        # 日期不匹配时不能借未开售豁免放行（方向钉子：防过松）
+        v = judge_case(2, 1, NO_DATA, allow_no_price=True)
+        assert v["passed"] is False
+        assert "date_correct" in v["fail_reasons"]
