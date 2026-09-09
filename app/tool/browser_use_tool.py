@@ -167,6 +167,8 @@ class BrowserUseTool(BaseTool, Generic[Context]):
     _url_visits: dict = PrivateAttr(default_factory=dict)
     # 跟踪"搜索刚被点击"，防止搜索后立即跳站
     _just_clicked_search: bool = PrivateAttr(default=False)
+    # 任务卡：结构化用户意图（城市/日期），城市/日期/搜索三处对卡校验用
+    _task_card = PrivateAttr(default=None)
 
     def _reset_url_counter(self, page_url: str = None):
         """重置 URL 计数器，表示在该页面取得了实质进展。"""
@@ -2109,8 +2111,17 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     if dom_val:
                         self._record_finding(f"已选择 出发日期 = {dom_val}")
                         self._reset_url_counter(page.url)
+                        card_note = ""
+                        if self._task_card and self._task_card.departure_date:
+                            if dom_val == self._task_card.departure_date:
+                                card_note = f"\n✓ 与任务卡日期一致: {dom_val}"
+                            else:
+                                card_note = (
+                                    f"\n⚠️ 回读 {dom_val} ≠ 任务卡 {self._task_card.departure_date}"
+                                    "——日期选错，重新选择"
+                                )
                         return ToolResult(
-                            output=f"[click] ✓ 日历DOM选择+回读验证: {dom_val}（目标 {t_month}月{t_day}日）"
+                            output=f"[click] ✓ 日历DOM选择+回读验证: {dom_val}（目标 {t_month}月{t_day}日）{card_note}"
                         )
                     logger.info(f"[click] 日历DOM选择失败，回退视觉模型")
                 logger.info(f"[click] 检测到日期类描述，使用视觉模型精确定位（Playwright部分匹配不可靠）")
@@ -2167,9 +2178,16 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                             "timeout": "等待12s未见价格或空结果标记，页面可能仍在加载",
                         }[state]
                         logger.info(f"[click] 结果页等待终态: {state}")
-                        return ToolResult(
-                            output=f"[click] 成功点击搜索按钮并触发跳转: {url_after[:80]}\n{note}"
+                        # 任务卡最后一道闸：搜索 URL 参数对卡校验（日期/城市带错值搜出去在这暴露）
+                        card_notes = (
+                            self._task_card.verify_search_url(url_after)
+                            if self._task_card
+                            else []
                         )
+                        output = f"[click] 成功点击搜索按钮并触发跳转: {url_after[:80]}\n{note}"
+                        if card_notes:
+                            output += "\n" + "\n".join(card_notes)
+                        return ToolResult(output=output)
                     logger.info(f"[click] 已点击搜索按钮元素，但 URL 未变化（可能弹窗或需等待）")
                     return ToolResult(
                         output=f"[click] 已点击搜索按钮（{clicked}），URL 未跳转，可能页面无变化或需要等待加载"
@@ -2258,6 +2276,26 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             "depart", "arriv", "city", "departure", "destination",
             "出发", "到达", "城市输入"
         ])
+
+    def set_task_card(self, card) -> None:
+        """接收 agent 构建的任务卡（结构化用户意图），后续城市/日期/搜索自动对卡校验。"""
+        self._task_card = card
+
+    def _city_card_note(self, is_destination: bool, typed: str) -> str:
+        """城市选择对任务卡校验：agent 填入与用户意图不符的城市时立即警告。"""
+        if not self._task_card:
+            return ""
+        expected = (
+            self._task_card.arrival if is_destination else self._task_card.departure
+        )
+        if not expected:
+            return ""
+        field_cn = "到达" if is_destination else "出发"
+        if expected in typed or typed in expected:
+            return f"\n✓ 与任务卡{field_cn}城市一致: {expected}"
+        return (
+            f"\n⚠️ 填入 '{typed}' ≠ 任务卡{field_cn}城市 '{expected}'——选错了，清掉重选"
+        )
 
     def _record_finding(self, finding: str):
         """记录一条进度发现，用于注入 prompt 让 agent 看到自己的进度。"""
@@ -3001,8 +3039,9 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                 if readback and text in readback:
                     self._record_finding(f"已选择 {element_description} = {text}")
                     self._reset_url_counter(page.url)
+                    card_note = self._city_card_note(is_destination, text)
                     return ToolResult(
-                        output=f"[type] 已选择 '{element_description}' = '{text}' | ✓ 点下拉验证: '{readback}'"
+                        output=f"[type] 已选择 '{element_description}' = '{text}' | ✓ 点下拉验证: '{readback}'{card_note}"
                     )
 
                 # 检测是否触发模糊搜索跳转（qunar 按 Enter 选中"所有地点"）→ 返回搜索页
