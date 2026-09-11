@@ -11,7 +11,7 @@ from urllib.parse import quote
 from app.intent.card import IntentCard
 from app.intent.extractor import _generic_tool, _spec_tool, clean_values
 from app.intent.matchers import apply_match, normalize_date
-from app.intent.spec import get_spec, load_specs
+from app.intent.spec import _parse_spec, get_spec, load_specs
 
 
 def make_flight_card(**value_overrides) -> IntentCard:
@@ -83,7 +83,6 @@ class TestLoadSpecs(unittest.TestCase):
     def test_all_domains_loaded(self):
         domains = {s.domain for s in load_specs()}
         self.assertIn("flight_query", domains)
-        self.assertIn("hotel_query", domains)
         self.assertIn("train_query", domains)
 
     def test_flight_fields_parsed(self):
@@ -99,9 +98,16 @@ class TestLoadSpecs(unittest.TestCase):
         self.assertEqual(spec.url_asserts["departure_date"].param, "searchDepartureTime")
         self.assertEqual(spec.url_asserts["arrival"].match, "contains")
 
-    def test_hotel_has_no_url_asserts(self):
-        # hotel 只配 input_asserts——url_asserts 缺省应为空而非报错
-        self.assertEqual(get_spec("hotel_query").url_asserts, {})
+    def test_spec_without_optional_sections(self):
+        # url_asserts / execution_notes 缺省应为空而非报错。flight/train 都配了这两段，
+        # 故用内联最小配置覆盖该默认分支（原由 hotel.yaml 承担，该场景已下线）。
+        spec = _parse_spec({"domain": "minimal_query", "fields": {}})
+        self.assertEqual(spec.url_asserts, {})
+        self.assertEqual(spec.execution_notes, [])
+        # 未配置 url_asserts 的场景，URL 终闸直接空跳
+        self.assertEqual(
+            IntentCard(spec=spec, values={}).verify_url("https://example.com/?a=1"), []
+        )
 
     def test_execution_notes_parsed(self):
         # 执行要点进配置（站点知识随卡注入）；未配置的领域缺省为空
@@ -109,13 +115,12 @@ class TestLoadSpecs(unittest.TestCase):
         self.assertIn("kyfw.12306.cn", notes)  # 官方 12306 GUI 表单路径（实测）
         self.assertIn("禁止拼接", notes)  # 设计约束：全程真实表单，不拼结果页 URL
         self.assertEqual(get_spec("flight_query").execution_notes, [])
-        self.assertEqual(get_spec("hotel_query").execution_notes, [])
 
     def test_get_unknown_domain_returns_none(self):
         self.assertIsNone(get_spec("bus_query"))
 
     def test_train_fields_parsed(self):
-        # 第三场景：字段集与机票相同——火车票查询表单本来也只有出发地/到达地/出发日
+        # 第二场景：字段集与机票相同——火车票查询表单本来也只有出发地/到达地/出发日
         spec = get_spec("train_query")
         self.assertEqual(set(spec.fields), {"departure", "arrival", "departure_date"})
         self.assertEqual(spec.fields["departure_date"].ftype, "date")
@@ -153,27 +158,8 @@ class TestBindFieldFlight(unittest.TestCase):
         self.assertIsNone(self.card.bind_field(""))
 
 
-class TestBindFieldHotel(unittest.TestCase):
-    """第二场景证明配置驱动：同一引擎，不同 yaml，绑定语义正确。"""
-
-    def setUp(self):
-        self.card = IntentCard(
-            spec=get_spec("hotel_query"),
-            values={"city": "上海", "checkin": "2026-10-01", "checkout": "2026-10-03"},
-        )
-
-    def test_bindings(self):
-        self.assertEqual(self.card.bind_field("入住日期"), "checkin")
-        self.assertEqual(self.card.bind_field("离店日期"), "checkout")
-        self.assertEqual(self.card.bind_field("城市"), "city")
-
-    def test_verify_url_empty_without_asserts(self):
-        # 未配置 url_asserts 的场景，URL 终闸直接空跳
-        self.assertEqual(self.card.verify_url("https://hotel.qunar.com/?city=上海"), [])
-
-
 class TestBindFieldTrain(unittest.TestCase):
-    """第三场景：同一引擎、不同 yaml，绑定语义须与机票一致。"""
+    """第二场景：同一引擎、不同 yaml，绑定语义须与机票一致。"""
 
     def setUp(self):
         self.card = IntentCard(
@@ -376,14 +362,6 @@ class TestSpecToolGeneration(unittest.TestCase):
         self.assertIn(
             "YYYY-MM-DD",
             tool["function"]["parameters"]["properties"]["departure_date"]["description"],
-        )
-
-    def test_hotel_tool_schema_differs(self):
-        tool = _spec_tool(get_spec("hotel_query"))
-        self.assertEqual(tool["function"]["name"], "submit_hotel_query")
-        self.assertEqual(
-            set(tool["function"]["parameters"]["properties"]),
-            {"city", "checkin", "checkout"},
         )
 
     def test_train_tool_schema(self):
