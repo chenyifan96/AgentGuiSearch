@@ -137,27 +137,5 @@ extract_prompt: |-
   Page content:
   {page_content}
 
-# smart_click 元素匹配器 prompt（占位：element_description / elements_text）
-element_matcher_prompt: |-
-  根据用户描述找到最匹配的元素。
-
-  用户描述: {element_description}
-
-  页面元素:
-  {elements_text}
-
-  请返回最匹配的元素索引（只返回数字，如: 5）。如果没有找到匹配的元素，返回 -1。
-
-# smart_input 输入框匹配器 prompt（占位：element_description / inputs_text）
-input_matcher_prompt: |-
-  根据用户描述找到最匹配的输入框。
-
-  用户描述: {element_description}
-
-  输入框列表:
-  {inputs_text}
-
-  请返回最匹配的输入框索引（只返回数字，如: 0）。如果没有找到匹配的输入框，返回 -1。
-
-# 元素/输入框匹配器的 system 消息
+# 元素/输入框匹配器的 system 消息（type 二层 JS 收集输入框时使用）
 element_matcher_system: "你是一个精确的页面元素匹配器。只返回元素索引数字。"
