@@ -838,7 +838,6 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     await asyncio.sleep(seconds_to_wait)
                     return ToolResult(output=f"Waited for {seconds_to_wait} seconds")
 
-                # 简化的 click 操作：智能路由（JavaScript -> 视觉模型）
                 # GUI-Plus 交互式驾驶：完成需要多步操作的子任务（如填写整个机票表单）
                 elif action == "vision_task":
                     if not goal:
@@ -847,6 +846,8 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                         )
                     return await self._execute_vision_task(context, goal)
 
+                # click：日期描述走站点/通用日期配方、搜索按钮先试 _click_submit_button，
+                # 未命中或失败回退 GUI-Plus 视觉（两层降级，详见 _click）
                 elif action == "click":
                     if not element_description:
                         return ToolResult(
@@ -862,7 +863,8 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     self._append_card_note(result, element_description, self._last_card_actual)
                     return result
 
-                # 简化的 type 操作：智能路由（JavaScript -> 视觉模型）
+                # type：城市描述走下拉配方、日期描述走日历/12306 配方，
+                # 未命中或失败回退 GUI-Plus 视觉（两层降级，详见 _type）
                 elif action == "type":
                     if not element_description:
                         return ToolResult(
@@ -1795,255 +1797,6 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             traceback.print_exc()
             return ToolResult(error=f"[vision] GUI-Plus 视觉分析失败: {str(e)}")
 
-    async def _execute_smart_click(
-        self, context: BrowserContext, element_description: str
-    ) -> ToolResult:
-        """
-        智能点击：通过分析页面 HTML 找到匹配的元素并点击。
-        结合 LLM 理解和 JavaScript 执行，比纯视觉坐标更精确。
-        """
-        try:
-            page = await context.get_current_page()
-            await page.bring_to_front()
-            await page.wait_for_load_state()
-
-            # 1. 获取页面的可交互元素信息（只获取视窗内可见的）
-            viewport_height = await page.evaluate("window.innerHeight")
-            viewport_width = await page.evaluate("window.innerWidth")
-
-            elements_info = await page.evaluate("""
-                (viewportInfo) => {
-                    const elements = [];
-                    const { height: vh, width: vw } = viewportInfo;
-
-                    // 收集所有可点击元素（只在视窗内的）
-                    const clickables = document.querySelectorAll('button, a, [onclick], [role="button"], input[type="submit"], input[type="button"], [class*="btn"], [class*="button"], [class*="search"]');
-                    clickables.forEach((el, idx) => {
-                        const rect = el.getBoundingClientRect();
-                        // 只收集在视窗内的元素
-                        if (rect.width > 0 && rect.height > 0 &&
-                            rect.y >= 0 && rect.y < vh &&
-                            rect.x >= 0 && rect.x < vw) {
-                            elements.push({
-                                index: idx,
-                                tag: el.tagName.toLowerCase(),
-                                text: (el.innerText || el.value || el.placeholder || '').trim().substring(0, 100),
-                                className: el.className,
-                                id: el.id,
-                                type: el.type || '',
-                                ariaLabel: el.getAttribute('aria-label') || '',
-                                title: el.title || '',
-                                href: el.href || '',
-                                rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-                            });
-                        }
-                    });
-                    // 收集所有 div/span 可能是按钮的元素（日期、日历等）
-                    const divButtons = document.querySelectorAll('div[class*="date"], div[class*="day"], span[class*="date"], span[class*="day"], td[class*="date"], td[class*="day"]');
-                    divButtons.forEach((el, idx) => {
-                        const rect = el.getBoundingClientRect();
-                        if (rect.width > 0 && rect.height > 0 &&
-                            rect.y >= 0 && rect.y < vh &&
-                            rect.x >= 0 && rect.x < vw) {
-                            elements.push({
-                                index: clickables.length + idx,
-                                tag: el.tagName.toLowerCase(),
-                                text: (el.innerText || '').trim().substring(0, 50),
-                                className: el.className,
-                                id: el.id,
-                                rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-                            });
-                        }
-                    });
-                    return elements.slice(0, 100); // 限制数量
-                }
-            """, {"height": viewport_height, "width": viewport_width})
-
-            if not elements_info:
-                return ToolResult(error="[smart] 未找到可点击元素")
-
-            # 2. 使用 LLM 找到最匹配的元素
-            elements_text = "\n".join([
-                f"[{e['index']}] <{e['tag']}> text='{e['text']}' class='{e.get('className', '')[:50]}' id='{e.get('id', '')}' aria='{e.get('ariaLabel', '')}'"
-                for e in elements_info
-            ])
-
-            # 元素匹配 prompt（集中管理于 Prompt/browser_use.yaml）；用 replace 避免元素文本含 {} 时 format 崩溃
-            _match_tpl = load_prompts("browser_use")["element_matcher_prompt"]
-            prompt = (
-                _match_tpl.replace("{element_description}", element_description)
-                .replace("{elements_text}", elements_text)
-            )
-
-            response = await self.llm.ask(
-                messages=[{"role": "user", "content": prompt}],
-                system_msgs=[{"role": "system", "content": load_prompts("browser_use")["element_matcher_system"]}]
-            )
-
-            # 解析索引
-            try:
-                match = re.search(r'-?\d+', response)
-                if not match:
-                    return ToolResult(error=f"[smart] 无法解析元素索引: {response}")
-                element_idx = int(match.group())
-            except ValueError:
-                return ToolResult(error=f"[smart] 无法解析元素索引: {response}")
-
-            if element_idx < 0 or element_idx >= len(elements_info):
-                # 尝试使用视觉模型作为备选
-                logger.warning(f"[smart] LLM 未找到匹配元素，尝试使用视觉模型")
-                return await self._execute_vision_action(context, f"点击{element_description}", "click")
-
-            # 3. 使用 JavaScript 点击元素
-            target = elements_info[element_idx]
-            click_x = target['rect']['x'] + target['rect']['width'] / 2
-            click_y = target['rect']['y'] + target['rect']['height'] / 2
-
-            logger.info(f"[smart] 找到元素: [{element_idx}] {target['tag']} '{target['text'][:30]}' at ({click_x:.0f}, {click_y:.0f})")
-
-            await page.mouse.click(click_x, click_y)
-            await asyncio.sleep(0.5)
-
-            return ToolResult(
-                output=f"[smart] 成功点击元素: {target['tag']} '{target['text'][:50]}' at ({click_x:.0f}, {click_y:.0f})"
-            )
-
-        except Exception as e:
-            logger.error(f"[smart] 点击失败: {e}")
-            # 回退到视觉模型
-            return await self._execute_vision_action(context, f"点击{element_description}", "click")
-
-    async def _execute_smart_input(
-        self, context: BrowserContext, element_description: str, text: str
-    ) -> ToolResult:
-        """
-        智能输入：通过分析页面 HTML 找到输入框并输入文本。
-        结合 LLM 理解和 JavaScript 执行，比纯视觉坐标更精确。
-        """
-        try:
-            page = await context.get_current_page()
-            await page.bring_to_front()
-            await page.wait_for_load_state()
-
-            # 1. 获取页面的所有输入元素（只获取视窗内可见的）
-            viewport_height = await page.evaluate("window.innerHeight")
-            viewport_width = await page.evaluate("window.innerWidth")
-
-            inputs_info = await page.evaluate("""
-                (viewportInfo) => {
-                    const inputs = [];
-                    const { height: vh, width: vw } = viewportInfo;
-
-                    // 收集所有输入元素
-                    const inputElements = document.querySelectorAll('input[type="text"], input[type="search"], input:not([type]), textarea, [contenteditable="true"], [role="textbox"], [role="combobox"]');
-                    inputElements.forEach((el, idx) => {
-                        const rect = el.getBoundingClientRect();
-                        // 只收集在视窗内的元素
-                        if (rect.width > 0 && rect.height > 0 &&
-                            rect.y >= 0 && rect.y < vh &&
-                            rect.x >= 0 && rect.x < vw) {
-                            // 尝试获取关联的 label
-                            let labelText = '';
-                            if (el.id) {
-                                const label = document.querySelector(`label[for="${el.id}"]`);
-                                if (label) labelText = label.innerText;
-                            }
-                            // 检查父元素的文本
-                            const parentText = el.parentElement ? (el.parentElement.innerText || '').split('\\n')[0] : '';
-
-                            inputs.push({
-                                index: idx,
-                                tag: el.tagName.toLowerCase(),
-                                placeholder: el.placeholder || '',
-                                value: el.value || '',
-                                name: el.name || '',
-                                id: el.id || '',
-                                className: el.className || '',
-                                ariaLabel: el.getAttribute('aria-label') || '',
-                                labelText: labelText,
-                                parentText: parentText.substring(0, 50),
-                                rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-                            });
-                        }
-                    });
-                    return inputs;
-                }
-            """, {"height": viewport_height, "width": viewport_width})
-
-            if not inputs_info:
-                return ToolResult(error="[smart] 未找到输入框元素")
-
-            # 2. 使用 LLM 找到最匹配的输入框
-            inputs_text = "\n".join([
-                f"[{i['index']}] <{i['tag']}> placeholder='{i['placeholder']}' value='{i['value'][:20]}' label='{i['labelText']}' parent='{i['parentText']}' aria='{i['ariaLabel']}'"
-                for i in inputs_info
-            ])
-
-            # 输入框匹配 prompt（集中管理于 Prompt/browser_use.yaml）；用 replace 避免输入框列表含 {} 时 format 崩溃
-            _input_tpl = load_prompts("browser_use")["input_matcher_prompt"]
-            prompt = (
-                _input_tpl.replace("{element_description}", element_description)
-                .replace("{inputs_text}", inputs_text)
-            )
-
-            response = await self.llm.ask(
-                messages=[{"role": "user", "content": prompt}],
-                system_msgs=[{"role": "system", "content": load_prompts("browser_use")["element_matcher_system"]}]
-            )
-
-            # 解析索引
-            try:
-                match = re.search(r'-?\d+', response)
-                if not match:
-                    return ToolResult(error=f"[smart] 无法解析输入框索引: {response}")
-                input_idx = int(match.group())
-            except ValueError:
-                return ToolResult(error=f"[smart] 无法解析输入框索引: {response}")
-
-            if input_idx < 0 or input_idx >= len(inputs_info):
-                # 尝试使用视觉模型作为备选
-                logger.warning(f"[smart] LLM 未找到匹配输入框，尝试使用视觉模型")
-                return await self._execute_vision_action(context, f"在{element_description}输入'{text}'", "type")
-
-            # 3. 使用 JavaScript 直接聚焦并输入
-            target = inputs_info[input_idx]
-            click_x = target['rect']['x'] + target['rect']['width'] / 2
-            click_y = target['rect']['y'] + target['rect']['height'] / 2
-
-            logger.info(f"[smart] 找到输入框: [{input_idx}] placeholder='{target['placeholder']}' at ({click_x:.0f}, {click_y:.0f})")
-
-            # 使用 JavaScript 找到并聚焦输入框
-            # 这比坐标点击更可靠，特别是对于动态出现的输入框
-            await page.evaluate(f"""
-                () => {{
-                    const inputs = document.querySelectorAll('input[type="text"], input[type="search"], input:not([type]), textarea, [contenteditable="true"], [role="textbox"], [role="combobox"]');
-                    const visibleInputs = Array.from(inputs).filter(el => {{
-                        const rect = el.getBoundingClientRect();
-                        return rect.width > 0 && rect.height > 0 && rect.y >= 0 && rect.y < window.innerHeight;
-                    }});
-                    if (visibleInputs[{input_idx}]) {{
-                        visibleInputs[{input_idx}].focus();
-                        visibleInputs[{input_idx}].select();
-                    }}
-                }}
-            """)
-            await asyncio.sleep(0.2)
-
-            # 清空并输入新文本
-            await page.keyboard.press("Control+a")
-            await asyncio.sleep(0.1)
-            await page.keyboard.type(text)
-            await asyncio.sleep(0.3)
-
-            return ToolResult(
-                output=f"[smart] 成功在输入框 '{target['placeholder'] or target['labelText'] or element_description}' 中输入: {text}"
-            )
-
-        except Exception as e:
-            logger.error(f"[smart] 输入失败: {e}")
-            # 回退到视觉模型
-            return await self._execute_vision_action(context, f"在{element_description}输入'{text}'", "type")
-
     # ========== 简化的 click 和 type 接口 ==========
 
     async def _click_submit_button(self, page) -> Optional[str]:
@@ -2553,65 +2306,6 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             """)
         except Exception:
             return ""
-
-    async def _keyboard_select_dropdown(self, page, text: str) -> str:
-        """
-        键盘导航选择下拉选项：ArrowDown选中第一项 → Enter确认。
-        对几乎所有标准HTML下拉选择器（ARIA combobox）有效。
-        返回回读值。
-        """
-        await asyncio.sleep(0.6)  # 等待下拉渲染
-        await page.keyboard.press("ArrowDown")
-        await asyncio.sleep(0.15)
-        await page.keyboard.press("Enter")
-        await asyncio.sleep(0.5)  # 等待DOM更新
-        return await self._readback_active_input(page)
-
-    async def _focus_city_input(self, page, is_destination: bool) -> bool:
-        """通过 JS 定位城市输入框并点击其交互容器（qcbox / ant-select），确保获得焦点。
-
-        qunar 的 qcbox 组件会用 placeholder 浮层挡住输入框，直接点输入框无效，
-        必须点 .qunar-qcbox 容器才能聚焦；ant-select 同理需点 selector。
-        返回是否成功聚焦。
-        """
-        try:
-            target = await page.evaluate(
-                """(isDest) => {
-                    const inputs = document.querySelectorAll('input');
-                    let best = null;
-                    for (const el of inputs) {
-                        const rect = el.getBoundingClientRect();
-                        if (rect.width <= 0 || rect.height <= 0) continue;  // 只找可见输入框
-                        const id = (el.id || '').toLowerCase();
-                        const name = (el.name || '').toLowerCase();
-                        const ph = (el.placeholder || '').toLowerCase();
-                        const isDestMatch = isDest && (
-                            name.includes('tocity') || name.includes('arrcity') ||
-                            id.includes('arrcity') || ph.includes('到达') || ph.includes('目的')
-                        );
-                        const isDepMatch = !isDest && (
-                            name.includes('fromcity') || name.includes('depcity') ||
-                            id.includes('depcity') || ph.includes('出发')
-                        );
-                        if (isDestMatch || isDepMatch) { best = el; break; }
-                    }
-                    if (!best) return null;
-                    // 优先点击交互容器（qcbox / ant-select selector），placeholder 浮层挡在输入框上
-                    const container = best.closest('.qunar-qcbox') || best.closest('.ant-select') || best;
-                    const r = container.getBoundingClientRect();
-                    container.scrollIntoView({ block: 'center' });
-                    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-                }""",
-                is_destination,
-            )
-            if not target:
-                return False
-            await page.mouse.click(target["x"], target["y"])
-            await asyncio.sleep(0.6)
-            return True
-        except Exception as e:
-            logger.warning(f"[type] 城市输入框聚焦失败: {e}")
-            return False
 
     @staticmethod
     def _is_12306(page) -> bool:
