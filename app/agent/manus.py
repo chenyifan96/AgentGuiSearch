@@ -1,3 +1,4 @@
+import os
 from typing import Dict, List, Optional
 
 from pydantic import Field, model_validator
@@ -5,11 +6,11 @@ from pydantic import Field, model_validator
 from app.agent.browser import BrowserContextHelper
 from app.agent.toolcall import ToolCallAgent
 from app.config import config
+from app.intent import IntentCard, build_intent_card
 from app.llm import LLM
 from app.logger import logger
 from app.prompt.manus import NEXT_STEP_PROMPT, SYSTEM_PROMPT
 from app.schema import Message
-from app.task_card import TaskCard, build_task_card
 from app.tool import Terminate, ToolCollection
 from app.tool.ask_human import AskHuman
 from app.tool.browser_use_tool import BrowserUseTool
@@ -54,9 +55,10 @@ class Manus(ToolCallAgent):
         default_factory=dict
     )  # server_id -> url/command
     _initialized: bool = False
-    # 任务卡：结构化用户意图（首轮惰性构建），城市/日期/搜索的全程校验基准
-    _task_card: Optional[TaskCard] = None
-    _task_card_attempted: bool = False
+    # 意图卡：结构化用户意图（首轮惰性构建，场景配置见 app/intent/domains/），
+    # 城市/日期/搜索的全程校验基准
+    _intent_card: Optional[IntentCard] = None
+    _intent_attempted: bool = False
 
     @model_validator(mode="after")
     def initialize_helper(self) -> "Manus":
@@ -151,26 +153,32 @@ class Manus(ToolCallAgent):
             await self.initialize_mcp_servers()
             self._initialized = True
 
-        # 任务卡：首轮惰性构建（一次结构化 LLM 调用），注入提示词并传给浏览器工具对卡校验
-        if self._task_card is None and not self._task_card_attempted:
-            self._task_card_attempted = True
+        # 意图卡：首轮惰性构建（一次结构化 LLM 调用，领域路由由模型选择 submit_<domain> 工具完成），
+        # 注入提示词并传给浏览器工具对卡校验；
+        # AGENTGUI_NO_INTENT_CARD=1 时关闭（无卡模式，A/B 对比测试用）
+        if (
+            self._intent_card is None
+            and not self._intent_attempted
+            and not os.getenv("AGENTGUI_NO_INTENT_CARD")
+        ):
+            self._intent_attempted = True
             query = next(
                 (m.content for m in self.memory.messages if m.role == "user"), ""
             )
             if query:
-                self._task_card = await build_task_card(query, self.llm)
-                if self._task_card:
+                self._intent_card = await build_intent_card(query, self.llm)
+                if self._intent_card:
                     logger.info(
-                        f"[task-card] 已构建: {self._task_card.summary_line()}"
+                        f"[intent] 已构建: {self._intent_card.summary_line()}"
                     )
                     browser_tool = self.available_tools.get_tool(
                         BrowserUseTool().name
                     )
-                    if browser_tool and hasattr(browser_tool, "set_task_card"):
-                        browser_tool.set_task_card(self._task_card)
+                    if browser_tool and hasattr(browser_tool, "set_intent_card"):
+                        browser_tool.set_intent_card(self._intent_card)
                 else:
                     logger.info(
-                        "[task-card] 构建失败或非出行查询，进入无卡模式（对卡校验跳过）"
+                        "[intent] 构建失败或非已配置领域，进入无卡模式（对卡校验跳过）"
                     )
 
         original_prompt = self.next_step_prompt
@@ -216,9 +224,9 @@ class Manus(ToolCallAgent):
             self.next_step_prompt = (
                 await self.browser_context_helper.format_next_step_prompt()
             )
-            # 注入任务卡基准：城市/日期操作必须与之一致（工具层会自动对卡校验）
-            if self._task_card:
-                card_block = self._task_card.summary()
+            # 注入意图卡基准：相关字段操作必须与之一致（工具层会自动对卡校验）
+            if self._intent_card:
+                card_block = self._intent_card.summary()
                 if card_block:
                     self.next_step_prompt += "\n\n" + card_block
 

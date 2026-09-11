@@ -167,8 +167,10 @@ class BrowserUseTool(BaseTool, Generic[Context]):
     _url_visits: dict = PrivateAttr(default_factory=dict)
     # 跟踪"搜索刚被点击"，防止搜索后立即跳站
     _just_clicked_search: bool = PrivateAttr(default=False)
-    # 任务卡：结构化用户意图（城市/日期），城市/日期/搜索三处对卡校验用
-    _task_card = PrivateAttr(default=None)
+    # 意图卡：配置驱动的结构化用户意图（app/intent），城市/日期/搜索三处对卡校验用
+    _intent_card = PrivateAttr(default=None)
+    # 本次 type/click 操作已知的页面实际值（各策略分支记录，分发层统一对卡校验）
+    _last_card_actual = PrivateAttr(default=None)
 
     def _reset_url_counter(self, page_url: str = None):
         """重置 URL 计数器，表示在该页面取得了实质进展。"""
@@ -374,9 +376,19 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                         await asyncio.sleep(3)
                         await page.goto(url, wait_until="domcontentloaded")
 
+                    # 意图卡终闸同样覆盖直达 URL：agent 按执行要点构造结果页 URL
+                    # （如火车票 stationToStation.htm）时，城市/日期笔误在这里对卡暴露
+                    card_notes = (
+                        self._intent_card.verify_url(url)
+                        if self._intent_card
+                        else []
+                    )
+                    output = f"Navigated to {url}"
                     if url != original_url:
-                        return ToolResult(output=f"Navigated to {url} (日期已自动修正)")
-                    return ToolResult(output=f"Navigated to {url}")
+                        output += " (日期已自动修正)"
+                    if card_notes:
+                        output += "\n" + "\n".join(card_notes)
+                    return ToolResult(output=output)
 
                 elif action == "go_back":
                     await context.go_back()
@@ -846,6 +858,8 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     # 检测搜索按钮点击
                     if any(kw in (element_description or "") for kw in ["搜索", "查询", "search"]):
                         self._just_clicked_search = True
+                    # 意图卡回执统一挂载：日期等有页面回读值的点击在此对卡校验
+                    self._append_card_note(result, element_description, self._last_card_actual)
                     return result
 
                 # 简化的 type 操作：智能路由（JavaScript -> 视觉模型）
@@ -858,7 +872,16 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                         return ToolResult(
                             error="text is required for 'type' action"
                         )
-                    return await self._type(context, element_description, text)
+                    result = await self._type(context, element_description, text)
+                    # 意图卡回执统一挂载：城市/日期/普通文本所有策略路径在此对卡校验；
+                    # 无回读值时只报"未能确认"，不可退回 text 自证 ✓（见 _append_card_note）
+                    self._append_card_note(
+                        result,
+                        element_description,
+                        self._last_card_actual,
+                        requested=text,
+                    )
+                    return result
 
                 else:
                     return ToolResult(error=f"Unknown action: {action}")
@@ -1023,31 +1046,55 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     return ToolResult(error=f"无法从模型响应中解析 JSON: {fixed_response}")
             else:
                 json_str = json_match.group()
+                result = None
                 try:
                     result = json.loads(json_str)
                 except json.JSONDecodeError as e:
-                    # 尝试补缺失的 }
-                    open_braces = json_str.count('{')
-                    close_braces = json_str.count('}')
-                    if open_braces > close_braces:
-                        fixed_json = json_str + '}' * (open_braces - close_braces)
+                    # GUI-Plus 偶发返回两个拼接的 JSON 对象（上面的正则贪婪匹配会把它们
+                    # 整体捕获成一个串），json.loads 抛 Extra data。取第一个完整对象即可，
+                    # 不必因此作废整个视觉动作（2026-09-11 火车票日期填写实测踩坑：
+                    # 一次双对象响应让整个 vision_type 报废，日期完全没填上）。
+                    if "Extra data" in str(e):
                         try:
-                            result = json.loads(fixed_json)
-                            logger.warning(f"[GUI-Plus] Fixed incomplete JSON response")
+                            result, _ = json.JSONDecoder().raw_decode(json_str.lstrip())
+                            logger.warning(
+                                f"[GUI-Plus] 响应含多个 JSON 对象，取第一个: {json_str[:100]}"
+                            )
                         except json.JSONDecodeError:
-                            return ToolResult(error=f"JSON 解析失败: {e}, 原始响应: {json_str}")
-                    else:
-                        # 最后尝试：去除尾部多余字符后再补 }
-                        clean_json = re.sub(r'[^}]+$', '', json_str)
-                        open_b = clean_json.count('{')
-                        close_b = clean_json.count('}')
-                        if open_b > close_b:
-                            clean_json += '}' * (open_b - close_b)
-                        try:
-                            result = json.loads(clean_json)
-                            logger.warning(f"[GUI-Plus] Fixed malformed JSON by truncating")
-                        except json.JSONDecodeError:
-                            return ToolResult(error=f"JSON 解析失败: {e}, 原始响应: {json_str}")
+                            return ToolResult(
+                                error=f"JSON 解析失败: {e}, 原始响应: {json_str}"
+                            )
+                    if result is None:
+                        # 尝试补缺失的 }
+                        open_braces = json_str.count('{')
+                        close_braces = json_str.count('}')
+                        if open_braces > close_braces:
+                            fixed_json = json_str + '}' * (open_braces - close_braces)
+                            try:
+                                result = json.loads(fixed_json)
+                                logger.warning(
+                                    f"[GUI-Plus] Fixed incomplete JSON response"
+                                )
+                            except json.JSONDecodeError:
+                                return ToolResult(
+                                    error=f"JSON 解析失败: {e}, 原始响应: {json_str}"
+                                )
+                        else:
+                            # 最后尝试：去除尾部多余字符后再补 }
+                            clean_json = re.sub(r'[^}]+$', '', json_str)
+                            open_b = clean_json.count('{')
+                            close_b = clean_json.count('}')
+                            if open_b > close_b:
+                                clean_json += '}' * (open_b - close_b)
+                            try:
+                                result = json.loads(clean_json)
+                                logger.warning(
+                                    f"[GUI-Plus] Fixed malformed JSON by truncating"
+                                )
+                            except json.JSONDecodeError:
+                                return ToolResult(
+                                    error=f"JSON 解析失败: {e}, 原始响应: {json_str}"
+                                )
 
             # 修复 GUI-Plus 不规范的响应格式
             action_type = result.get("action", "").strip().upper()
@@ -2089,6 +2136,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             await page.wait_for_load_state()
 
             logger.info(f"[click] 尝试点击: '{element_description}'")
+            self._last_card_actual = None  # 本操作的页面回读值，出口由分发层统一对卡校验
 
             # 检查是否是日期类描述 - 描述中含"具体日期"（X月X日 / X号 / 纯数字 / ISO日期）才走日历视觉路径。
             # 注意：仅含"日历"字样不算（如"价格日历右侧的翻页箭头按钮"），否则指令会被拼成
@@ -2138,6 +2186,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     ok, detail = await self._verify_date_selected(page, element_description)
                     if ok:
                         logger.info(f"[click] ✓ 日期回读验证通过: {detail}")
+                        self._last_card_actual = detail
                         return ToolResult(
                             output=f"{str(result.output).strip()}\n✓ 日期回读验证: {detail}"
                         )
@@ -2178,10 +2227,10 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                             "timeout": "等待12s未见价格或空结果标记，页面可能仍在加载",
                         }[state]
                         logger.info(f"[click] 结果页等待终态: {state}")
-                        # 任务卡最后一道闸：搜索 URL 参数对卡校验（日期/城市带错值搜出去在这暴露）
+                        # 意图卡最后一道闸：搜索 URL 参数对卡校验（日期/城市带错值搜出去在这暴露）
                         card_notes = (
-                            self._task_card.verify_search_url(url_after)
-                            if self._task_card
+                            self._intent_card.verify_url(url_after)
+                            if self._intent_card
                             else []
                         )
                         output = f"[click] 成功点击搜索按钮并触发跳转: {url_after[:80]}\n{note}"
@@ -2277,25 +2326,52 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             "出发", "到达", "城市输入"
         ])
 
-    def set_task_card(self, card) -> None:
-        """接收 agent 构建的任务卡（结构化用户意图），后续城市/日期/搜索自动对卡校验。"""
-        self._task_card = card
+    def set_intent_card(self, card) -> None:
+        """接收 agent 构建的意图卡（配置驱动结构化意图），后续城市/日期/搜索自动对卡校验。"""
+        self._intent_card = card
 
-    def _city_card_note(self, is_destination: bool, typed: str) -> str:
-        """城市选择对任务卡校验：agent 填入与用户意图不符的城市时立即警告。"""
-        if not self._task_card:
+    def _intent_card_note(self, description: str, actual: str) -> str:
+        """输入闸：操作描述绑定到意图卡字段后，用页面回读值对卡校验（城市/日期等输入共用）。"""
+        if not self._intent_card:
             return ""
-        expected = (
-            self._task_card.arrival if is_destination else self._task_card.departure
-        )
-        if not expected:
+        field = self._intent_card.bind_field(description)
+        if not field:
             return ""
-        field_cn = "到达" if is_destination else "出发"
-        if expected in typed or typed in expected:
-            return f"\n✓ 与任务卡{field_cn}城市一致: {expected}"
-        return (
-            f"\n⚠️ 填入 '{typed}' ≠ 任务卡{field_cn}城市 '{expected}'——选错了，清掉重选"
-        )
+        return self._intent_card.check_value(field, actual)
+
+    def _append_card_note(
+        self, result: ToolResult, description: str, actual, requested: str = None
+    ) -> None:
+        """意图卡回执的统一挂载点：type/click 所有策略路径（含视觉兜底）的输出在此追加校验。
+
+        各分支只负责把已知的页面实际值记到 _last_card_actual；没有回读值（actual 为空）
+        绝不打印 ✓——拿"想填的值"当实际值去对卡等于用意图验证意图，会把"根本没填上"
+        变成"✓ 与任务卡一致"（2026-09-11 火车票实测：日期视觉填写整条失败，闸却报 ✓，
+        agent 据此认定填好继续往下走）。无回读值时只能做两件事：报"想填的值本身≠卡"
+        （这是另一类真错），或者如实说明"未能确认"。
+
+        requested 仅 type 侧传（要填的值）；click 侧描述不是"值"，不传即静默跳过。
+        """
+        if result.error:
+            return
+        if actual:
+            note = self._intent_card_note(description, str(actual))
+            if note:
+                result.output = f"{result.output or ''}{note}"
+            return
+        if not requested or not self._intent_card:
+            return
+        field = self._intent_card.bind_field(description)
+        if not field:
+            return
+        note = self._intent_card.check_value(field, str(requested))
+        if note.startswith("\n✓"):
+            # 无回读值时的 ✓ 不成立：只说明"想填的值"与卡一致，页面未必填上了
+            note = ""
+        if not note:
+            label = self._intent_card.spec.fields[field].label
+            note = f"\n⚠️ 未能确认{label}：未取得页面回读值，填写可能未生效"
+        result.output = f"{result.output or ''}{note}"
 
     def _record_finding(self, finding: str):
         """记录一条进度发现，用于注入 prompt 让 agent 看到自己的进度。"""
@@ -2482,10 +2558,12 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                         const ph = (el.placeholder || '').toLowerCase();
                         const dest = isDest && (
                             name.includes('tocity') || name.includes('arrcity') ||
-                            id.includes('arrcity') || ph.includes('到达') || ph.includes('目的'));
+                            id.includes('arrcity') || id.includes('tostationtext') ||
+                            ph.includes('到达') || ph.includes('目的'));
                         const dep = !isDest && (
                             name.includes('fromcity') || name.includes('depcity') ||
-                            id.includes('depcity') || ph.includes('出发'));
+                            id.includes('depcity') || id.includes('fromstationtext') ||
+                            ph.includes('出发'));
                         if (dest || dep) {
                             const rect = el.getBoundingClientRect();
                             const out = { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
@@ -2902,8 +2980,10 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                         if (r.width <= 0) continue;
                         const id = (el.id || '').toLowerCase();
                         const name = (el.name || '').toLowerCase();
-                        const dest = isDest && (name.includes('tocity') || name.includes('arrcity') || id.includes('arrcity'));
-                        const dep = !isDest && (name.includes('fromcity') || name.includes('depcity') || id.includes('depcity'));
+                        const dest = isDest && (name.includes('tocity') || name.includes('arrcity') ||
+                            id.includes('arrcity') || id.includes('tostationtext'));
+                        const dep = !isDest && (name.includes('fromcity') || name.includes('depcity') ||
+                            id.includes('depcity') || id.includes('fromstationtext'));
                         if (dest || dep) return el.value || '';
                     }
                     return '';
@@ -2970,6 +3050,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             await page.bring_to_front()
             await page.wait_for_load_state()
             logger.info(f"[type] 在 '{element_description}' 输入: '{text}'")
+            self._last_card_actual = None  # 本操作的页面回读值，出口由分发层统一对卡校验
 
             is_date = any(kw in element_description for kw in [
                 "日期", "出发日", "返程日", "选择日期", "日历", "date", "calendar", "出发时间", "返程时间"
@@ -3009,6 +3090,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                         if ok:
                             self._record_finding(f"已通过视觉选择 出发日期（{detail}）")
                             self._reset_url_counter(page.url)
+                            self._last_card_actual = detail
                             return ToolResult(
                                 output=f"{str(vision_result.output).strip()}\n✓ 日期回读验证: {detail}"
                             )
@@ -3039,9 +3121,9 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                 if readback and text in readback:
                     self._record_finding(f"已选择 {element_description} = {text}")
                     self._reset_url_counter(page.url)
-                    card_note = self._city_card_note(is_destination, text)
+                    self._last_card_actual = readback
                     return ToolResult(
-                        output=f"[type] 已选择 '{element_description}' = '{text}' | ✓ 点下拉验证: '{readback}'{card_note}"
+                        output=f"[type] 已选择 '{element_description}' = '{text}' | ✓ 点下拉验证: '{readback}'"
                     )
 
                 # 检测是否触发模糊搜索跳转（qunar 按 Enter 选中"所有地点"）→ 返回搜索页
@@ -3070,6 +3152,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     if vision_readback and text in vision_readback:
                         self._record_finding(f"已通过视觉选择 {element_description} = {text}")
                         self._reset_url_counter(page.url)
+                        self._last_card_actual = vision_readback
                         return ToolResult(
                             output=f"[type] 在 '{element_description}' 输入 '{text}' | ✓ 视觉选择成功: '{vision_readback}'"
                         )
@@ -3175,6 +3258,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                             verify_msg = f" | ✓ 已验证: '{readback}'"
                             self._record_finding(f"已成功输入 {element_description} = {text}")
                             self._reset_url_counter(page.url)
+                            self._last_card_actual = readback
                         self._last_typed_index = idx
                         self._last_typed_desc = element_description
                         return ToolResult(

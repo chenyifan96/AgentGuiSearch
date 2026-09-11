@@ -1,0 +1,51 @@
+# 火车票/高铁查询场景配置（第三个场景）
+#
+# 字段集与机票**相同**（出发地/到达地/出发日）——这不是偷懒：查火车票的输入要素
+# 本来就只有这三项。它独立成一个领域，是因为"同一个问题该去哪个站、走哪套流程"
+# 不同（机票 flight.qunar.com / 火车票官方 12306），意图分类要在这一步分叉，
+# 卡也要注入对应的领域说明。
+#
+# 车次/席别刻意不设字段：车次只在"查某趟车时刻表"时才用（那是另一个场景，不是本场景），
+# 席别是搜完在结果页筛的，都不是查询表单的输入项。
+#
+# url_asserts 仅作护栏（正路径是 12306 GUI 表单，查询后 URL 不变、不会触发）：
+# agent 若擅自拼接 train.qunar.com 结果页 URL（stationToStation.htm?fromStation=…），
+# go_to_url 直达时此闸仍会校验参数笔误。参数名来自 2026-09-10 实测。
+url_asserts:
+  departure: { param: fromStation, match: city }
+  arrival: { param: toStation, match: city }
+  departure_date: { param: date, match: date }
+# 执行要点：随任务卡注入提示词的站点知识（2026-09-11 探针实测 12306 表单全流程）。
+# 设计约束：全程 GUI 真实表单操作，禁止拼接任何结果页 URL（项目定位就是 GUI 自动化）。
+# train.qunar.com 首页已不渲染火车票表单（serve 机票促销内容，视觉模型会把促销筛选条
+# 误认成表单），火车票一律走 12306。
+execution_notes:
+  - 火车票查询走官方 12306：go_to_url https://kyfw.12306.cn/otn/leftTicket/init （余票查询无需登录，落地页就是查询表单），禁止拼接任何结果页 URL
+  - 出发地/到达地输入框输入城市名后，下方会弹出车站候选列表（两个输入框共用一个列表，且列表会绑在最后点击的那个框上），必须**点击**列表中站名完全匹配的候选（如"北京（北京）"）；不选候选直接回车会导致隐藏电码字段为空、点查询无任何反应，也可能选错站（实测点到高亮项会变成"北京北"）。工具会自动回读电码校验并在失败时重试，无需自己处理
+  - 出发日期不用点日历弹层，输入框下方有一条日期快选条，点其中的日期即可（工具会自动选好并回读校验）
+  - 三项填好后点击"查询"按钮：URL 从头到尾不变，结果表格在**当前页原地加载**（约 2-4 秒）——"URL 没变"是正常的，不是失败；工具会等到出现车次行才返回，随后直接 extract_content 提取
+  - 若查询后始终没有车次行，多半是车站没真正选中（电码为空），清空该城市框重新逐字输入并点击候选
+  - 答案第一行必须直接给结论：目标日期 + 一个具体车次 + 它的余票状态，例如"9月16日 G547 北京南→上海虹桥 06:18-12:11 二等座有票（共54趟）"，表格与要点放在其后（用户要的是第一眼看到答案，不是先看铺垫）
+  - 12306 列表展示的是各席别余票状态（有/充足/数字/候补/无），不显示票价——答案给"车次+出发到达时刻+余票状态"即可，不要去找票价；用户明确要票价时如实说明官方列表不含票价
+  - 用户说"高铁票"时答案只列 G/C 车次即可（结果页也有"GC-高铁/城际"筛选复选框，可不点）
+domain: train_query
+description: 火车票/高铁/动车查询
+fields:
+  departure:
+    label: 出发城市
+    element_keywords: [出发, 始发, fromstation, fromcity, departure]
+    bind_priority: 2 # "出发日期"须绑到日期字段而非这里（其 priority 更小）
+  arrival:
+    label: 到达城市
+    element_keywords: [到达, 目的, 终点, tostation, tocity, arrival]
+    bind_priority: 2
+  departure_date:
+    label: 出发日期
+    type: date
+    element_keywords: [日期, 出发日, 乘车日, 日历, date, calendar]
+    bind_pattern: '\d{1,2}月\d{1,2}[日号]|\d{4}[-/]\d{1,2}[-/]\d{1,2}|^\d{1,2}[日号]?$'
+    bind_priority: 1 # 日期描述（"9月28日"）是最强信号，pattern 命中直接绑定
+input_asserts:
+  departure: { match: city }
+  arrival: { match: city }
+  departure_date: { match: date }

@@ -1,0 +1,24 @@
+# 酒店查询场景配置（通用性验证用：字段集与机票不同，无 url_asserts）
+# 仅单测验证提取/绑定/断言链路，不做 E2E（qunar 酒店流程未验证）
+domain: hotel_query
+description: 酒店查询
+fields:
+  city:
+    label: 城市
+    element_keywords: [城市, 目的地, destination, city]
+    bind_priority: 3
+  checkin:
+    label: 入住日期
+    type: date
+    element_keywords: [入住, checkin]
+    bind_pattern: '\d{1,2}月\d{1,2}[日号]|\d{4}[-/]\d{1,2}[-/]\d{1,2}|^\d{1,2}[日号]?$'
+    bind_priority: 1
+  checkout:
+    label: 离店日期
+    type: date
+    element_keywords: [离店, 退房, checkout]
+    bind_priority: 2
+input_asserts:
+  city: { match: city }
+  checkin: { match: date }
+  checkout: { match: date }

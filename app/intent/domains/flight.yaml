@@ -1,0 +1,27 @@
+# 机票/航班查询场景配置（任务卡第一个领域）
+# 字段定义 = LLM 提取 schema；input_asserts = 输入框回读断言；url_asserts = 搜索 URL 终闸
+domain: flight_query
+description: 机票/航班查询
+fields:
+  departure:
+    label: 出发城市
+    element_keywords: [出发, 始发, fromcity, depcity, departure]
+    bind_priority: 2 # "出发日期"须绑到日期字段而非这里（其 priority 更小）
+  arrival:
+    label: 到达城市
+    element_keywords: [到达, 目的, 终点, tocity, arrcity, arrival]
+    bind_priority: 2
+  departure_date:
+    label: 出发日期
+    type: date
+    element_keywords: [日期, 出发日, 日历, date, calendar]
+    bind_pattern: '\d{1,2}月\d{1,2}[日号]|\d{4}[-/]\d{1,2}[-/]\d{1,2}|^\d{1,2}[日号]?$'
+    bind_priority: 1 # 日期描述（"9月28日"）是最强信号，pattern 命中直接绑定
+input_asserts:
+  departure: { match: city }
+  arrival: { match: city }
+  departure_date: { match: date }
+url_asserts:
+  departure_date: { param: searchDepartureTime, match: date }
+  departure: { param: searchDepartureAirport, match: contains }
+  arrival: { param: searchArrivalAirport, match: contains }

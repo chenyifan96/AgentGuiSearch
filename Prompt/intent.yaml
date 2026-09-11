@@ -1,0 +1,11 @@
+# 意图提取提示词（app/intent/extractor.py 使用）
+# {today}/{query}/{domains} 由代码运行时 replace，避免 format 与内容冲突
+extractor_system: "你是查询意图提取器。今天是 {today}。只做提取，不回答查询内容。"
+extractor_user: |-
+  用户查询：{query}
+
+  可选领域：{domains}
+  调用对应的 submit_<领域> 工具提交提取结果；与所有领域无关时调用 submit_generic_task。规则：
+  - 相对日期（明天/后天/下周三/X月X日未给年份）一律换算成绝对日期 YYYY-MM-DD，未给年份默认今年
+  - 城市只写城市名（'北京'，不带'市'）；查询未提及的字段填 null
+  - 拿不准属于哪个领域时，宁可选 submit_generic_task
