@@ -7,6 +7,8 @@
 # {date}/{date_cn}/{date_full}/{dep}/{arr} 占位符）。
 # allow_no_price: true 时，目标日期未开售（答案明确说明）可豁免价格项
 # （远期用例：价格客观不存在，能查到日期+如实说明即算通过）。
+# allow_availability: true 时（火车票用例），答案含正确日期+车次+余票状态可
+# 豁免价格项（12306 官方列表只显示余票不显示票价，这是官方渠道能给的全部数据）。
 
 defaults:
   max_steps: 12 # 单用例步数预算（超出记 steps_ok=false）
@@ -46,3 +48,12 @@ cases:
     date_offset_days: 20
     dep: 北京
     arr: 西安
+
+  - id: train-near
+    description: 火车票查询（第三领域 E2E 覆盖；站点知识在 app/intent/domains/train.yaml）
+    prompt_template: "查一下{date_cn}{dep}到{arr}的高铁票"
+    date_offset_days: 5
+    dep: 北京
+    arr: 上海
+    allow_availability: true # 12306 列表只显示余票非票价，车次+余票即为完整答案
+    max_steps: 12 # 12306 GUI 表单流（表单 3 字段+查询+提取，2026-09-11 起，禁拼 URL）

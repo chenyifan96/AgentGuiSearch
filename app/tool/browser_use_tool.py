@@ -2116,6 +2116,60 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             await asyncio.sleep(0.5)
         return "timeout"
 
+    async def _wait_12306_results(self, page, timeout: float = 20.0) -> int:
+        """等待 12306 查询结果，返回数据行数（0 表示没查到）。
+
+        12306 的查询是**原地 AJAX**：URL 从头到尾都是 /otn/leftTicket/init 不变，
+        结果直接加载进 `#queryLeftTable`。所以上层"URL 变了才算成功"的判据在这里
+        永远不成立，必须换判据——用结果数据行 `tr[id^="ticket_"]` 的条数：
+        表单有效时 2-3 秒内出现上百行（实测 115）；表单无效（车站电码为空）时
+        **永远 0 行且页面不报任何错**（实测），只能靠行数区分。
+        """
+        js = """() => document.querySelectorAll('#queryLeftTable tr[id^="ticket_"]').length"""
+        deadline = asyncio.get_event_loop().time() + timeout
+        while asyncio.get_event_loop().time() < deadline:
+            try:
+                rows = await page.evaluate(js)
+            except Exception:
+                rows = 0  # 提交瞬间页面可能处于中间态，evaluate 失败继续等
+            if rows:
+                return rows
+            await asyncio.sleep(0.5)
+        return 0
+
+    async def _read_12306_results_digest(self, page, limit: int = 15) -> str:
+        """把 12306 结果表前若干行压成紧凑文本，直接塞进工具输出。
+
+        为什么不交给 agent 再调 extract_content：extract_content 是把**整页** HTML
+        转 markdown 后按 `max_content_length`（默认仅 2000 字符）截断再送 LLM，
+        而 12306 结果页光导航栏+搜索历史就吃满预算，表格被整段截掉——E2E 实测 agent
+        拿到的是"页面仅显示主界面（导航菜单、搜索历史等），未包含结果表格"，于是空转
+        重试、白烧步数。结果本来就在 `#queryLeftTable` 里，按 DOM 直接读最可靠。
+        """
+        js = """
+            (limit) => {
+                const rows = [...document.querySelectorAll('#queryLeftTable tr[id^="ticket_"]')];
+                if (!rows.length) return '';
+                const squash = (el) => (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                const lines = rows.slice(0, limit).map((tr, i) => `${i + 1}. ${squash(tr)}`);
+                // 席别列名来自表头行（含"二等座"的那一行），缺了就只能看到一串"有/无"
+                const header = [...document.querySelectorAll('tr')]
+                    .map(squash).find(t => t.includes('二等座')) || '';
+                const out = [`12306 结果表：共 ${rows.length} 趟车次（下列前 ${lines.length} 趟）`];
+                if (header) out.push(`列顺序：${header}`);
+                out.push(...lines);
+                if (rows.length > lines.length) {
+                    out.push(`（其余 ${rows.length - lines.length} 趟未列出）`);
+                }
+                return out.join('\\n');
+            }
+        """
+        try:
+            return await page.evaluate(js, limit)
+        except Exception as e:
+            logger.warning(f"[click] 读取 12306 结果表失败: {e}")
+            return ""
+
     async def _click(self, context: BrowserContext, element_description: str) -> ToolResult:
         """
         简化的点击操作，自动选择最佳策略：
@@ -2155,21 +2209,20 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                 target = self._extract_target_date(element_description)
                 if target:
                     t_month, t_day = target
-                    dom_val = await self._select_date_from_calendar(page, t_month, t_day)
+                    dom_val = None
+                    if self._is_12306(page) and t_month:
+                        # 12306 没有日历弹层，走它自己的日期快选条
+                        dom_val = await self._select_date_12306(page, t_month, t_day)
+                    if not dom_val:
+                        dom_val = await self._select_date_from_calendar(
+                            page, t_month, t_day
+                        )
                     if dom_val:
                         self._record_finding(f"已选择 出发日期 = {dom_val}")
                         self._reset_url_counter(page.url)
-                        card_note = ""
-                        if self._task_card and self._task_card.departure_date:
-                            if dom_val == self._task_card.departure_date:
-                                card_note = f"\n✓ 与任务卡日期一致: {dom_val}"
-                            else:
-                                card_note = (
-                                    f"\n⚠️ 回读 {dom_val} ≠ 任务卡 {self._task_card.departure_date}"
-                                    "——日期选错，重新选择"
-                                )
+                        self._last_card_actual = dom_val
                         return ToolResult(
-                            output=f"[click] ✓ 日历DOM选择+回读验证: {dom_val}（目标 {t_month}月{t_day}日）{card_note}"
+                            output=f"[click] ✓ 日历DOM选择+回读验证: {dom_val}（目标 {t_month}月{t_day}日）"
                         )
                     logger.info(f"[click] 日历DOM选择失败，回退视觉模型")
                 logger.info(f"[click] 检测到日期类描述，使用视觉模型精确定位（Playwright部分匹配不可靠）")
@@ -2211,6 +2264,59 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             # 搜索/查询/提交按钮：优先直接点真正的 submit 元素（视觉坐标点击常点不中，无法触发表单提交）
             is_search_like = any(kw in element_description for kw in
                 ["搜索", "查询", "查一下", "查找", "search", "submit", "提交"])
+            if is_search_like and self._is_12306(page):
+                # 12306 是原地 AJAX 查询：URL 永不变化，不能沿用下面"URL 变了才算成功"的判据
+                clicked = await self._click_submit_button(page)
+                if clicked:
+                    rows = await self._wait_12306_results(page)
+                    if rows:
+                        logger.info(f"[click] 12306 查询完成：结果表 {rows} 行")
+                        digest = await self._read_12306_results_digest(page)
+                        if digest:
+                            # 结果直接给全，agent 不必再 extract（整页截断会丢表格）
+                            output = (
+                                f"[click] 12306 查询完成（URL 不变属正常，结果原地加载）。"
+                                f"以下即查询结果，可直接据此作答，无需再 extract_content：\n"
+                                f"{digest}\n"
+                                f"注：12306 列表只有余票状态没有票价，如实说明即可"
+                            )
+                        else:
+                            output = (
+                                f"[click] 12306 查询完成：结果表 {rows} 行"
+                                f"（URL 不变属正常，结果原地加载），可直接 extract_content"
+                            )
+                        # 意图卡最后一道闸（12306 的 URL 不带查询参数，verify_url 自然为空）
+                        card_notes = (
+                            self._intent_card.verify_url(page.url) if self._intent_card else []
+                        )
+                        if card_notes:
+                            output += "\n" + "\n".join(card_notes)
+                        return ToolResult(output=output)
+                    # 0 行：把真凶直接告诉 agent，别让它去猜"页面可能无变化"
+                    from_val, from_code = await self._read_12306_station(page, False)
+                    to_val, to_code = await self._read_12306_station(page, True)
+                    logger.warning(
+                        f"[click] 12306 查询后 20s 无车次行"
+                        f"（出发 '{from_val}'/电码'{from_code}'，到达 '{to_val}'/电码'{to_code}'）"
+                    )
+                    if not from_code or not to_code:
+                        bad = []
+                        if not from_code:
+                            bad.append(f"出发地（文本框='{from_val}'，电码为空）")
+                        if not to_code:
+                            bad.append(f"到达地（文本框='{to_val}'，电码为空）")
+                        diag = (
+                            "；".join(bad)
+                            + "：城市没有真正选中（直接回车、或点到列表高亮项都会留下空电码），"
+                            "需清空后逐字重新输入并点击候选城市，直到隐藏电码有值再查询"
+                        )
+                    else:
+                        diag = "出发/到达电码均已填写，可能该日期未开售、无直达车次或被限流，可如实说明"
+                    return ToolResult(
+                        output=f"[click] 12306 查询已点击，但 20s 内没有出现车次行。{diag}"
+                    )
+                logger.info("[click] 未找到 12306 查询按钮，回退常规点击")
+
             if is_search_like:
                 url_before = page.url
                 clicked = await self._click_submit_button(page)
@@ -2507,14 +2613,71 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             logger.warning(f"[type] 城市输入框聚焦失败: {e}")
             return False
 
+    @staticmethod
+    def _is_12306(page) -> bool:
+        """当前页面是否 12306。
+
+        12306 的查询表单与 qunar 差异很大（车站候选是 div#citem_N、日期是快选条、
+        查询后 URL 不变），城市/日期/查询三处都需要分路处理。
+        """
+        try:
+            return "kyfw.12306.cn" in (page.url or "")
+        except Exception:
+            return False
+
+    async def _read_12306_station(self, page, is_destination: bool) -> tuple:
+        """读取 12306 车站字段，返回 (可见文本框值, 隐藏电码值)。
+
+        电码（#fromStation/#toStation）才是查询真正提交的参数。只看文本框会漏判：
+        输入城市后直接回车，文本框显示"北京"而电码为空，点查询静默无反应。
+        """
+        try:
+            got = await page.evaluate(
+                """(isDest) => {
+                    const t = document.querySelector(isDest ? '#toStationText' : '#fromStationText');
+                    const c = document.querySelector(isDest ? '#toStation' : '#fromStation');
+                    return [(t && t.value) || '', (c && c.value) || ''];
+                }""",
+                is_destination,
+            )
+            return (got[0], got[1]) if got else ("", "")
+        except Exception:
+            return ("", "")
+
     async def _click_city_option(self, page, text: str) -> bool:
-        """在可见的城市下拉选项中，点击文本精确匹配的选项（qunar qcbox）。
+        """在可见的城市下拉选项中，点击文本精确匹配的选项（qunar qcbox / 12306 车站列表）。
 
         注意：qunar 下拉第一项常为聚合的"所有地点"，ArrowDown+Enter 会选错，
         必须点击具体城市选项。使用 Playwright 真实鼠标点击（比 el.click() 可靠）。
         返回是否成功点击。
         """
         try:
+            if self._is_12306(page):
+                # 12306 车站候选：div#citem_N，首个子 span 是站名、第二个是拼音
+                # （div 的 textContent 是"北京beijing"，qunar 那套按"（"切分的匹配不适用）
+                target = await page.evaluate(
+                    """(city) => {
+                        const cands = document.querySelectorAll('div[id^="citem_"]');
+                        for (const el of cands) {
+                            const s = el.querySelector('span');
+                            const name = s ? (s.textContent || '').trim() : '';
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0 && name === city) {
+                                return { x: Math.round(r.x + r.width / 2),
+                                         y: Math.round(r.y + r.height / 2) };
+                            }
+                        }
+                        return null;
+                    }""",
+                    text,
+                )
+                if not target:
+                    return False
+                # 必须用真实鼠标点击：实测在 12306 上用 JS el.click() 提交的是列表的
+                # "高亮项"而不是被点项（点"北京"的候选却选中了高亮的"北京北"）
+                await page.mouse.click(target["x"], target["y"])
+                await asyncio.sleep(0.8)
+                return True
             target = await page.evaluate(
                 """(city) => {
                     const cands = document.querySelectorAll(
@@ -2873,6 +3036,96 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             return (int(m.group(1)), int(m.group(2)))
         return None
 
+    async def _read_12306_selected_date(self, page) -> str:
+        """读取 12306 日期快选条的当前选中项（返回 MM-DD，读不到返回空串）。
+
+        这是 12306 日期是否真正生效的**唯一可靠信号**：input#train_date 的显示值
+        能被 fill() 改掉而组件内部状态不变（实测），只有 li.sel 反映真实选中态。
+        """
+        try:
+            raw = await page.evaluate(
+                """() => {
+                    const li = document.querySelector('#date_range li.sel');
+                    return li ? (li.textContent || '').trim() : '';
+                }"""
+            )
+        except Exception:
+            return ""
+        m = re.match(r"(\d{2}-\d{2})", raw or "")
+        return m.group(1) if m else ""
+
+    @staticmethod
+    def _infer_12306_year(t_month: int) -> int:
+        """由目标月份推断年份：目标月比当前月早半年以上即为明年的票（跨年）。
+
+        12306 与快选条都只给 MM-DD，年份得自己补——而闸要拿"页面实际值"和任务卡
+        的 YYYY-MM-DD 比，两边必须同一口径，否则会把选对的日期报成"选错了"。
+        """
+        today = datetime.now()
+        return today.year + 1 if today.month - t_month >= 6 else today.year
+
+    async def _type_12306_date(self, page, t_month: int, t_day: int) -> bool:
+        """回退：往 #train_date 真实键盘输入 YYYY-MM-DD 并回车，仍以 li.sel 校验。
+
+        不能改用 fill()：实测 fill 只改显示值、不同步内部状态（li.sel 仍是旧日期），
+        拿显示值当成功信号会造出假 ✓。目标日已过去半年以上时按跨年处理。
+        """
+        year = self._infer_12306_year(t_month)
+        value = f"{year:04d}-{t_month:02d}-{t_day:02d}"
+        try:
+            loc = page.locator("input#train_date").first
+            await loc.click(timeout=3000)
+            await page.wait_for_timeout(200)
+            await loc.fill("")
+            await loc.type(value, delay=100)
+            await page.wait_for_timeout(400)
+            await page.keyboard.press("Enter")
+            await asyncio.sleep(0.6)
+            await page.keyboard.press("Escape")
+        except Exception as e:
+            logger.warning(f"[date-12306] 输入日期回退失败: {e}")
+            return False
+        return await self._read_12306_selected_date(page) == f"{t_month:02d}-{t_day:02d}"
+
+    async def _select_date_12306(self, page, t_month: int, t_day: int) -> Optional[str]:
+        """【12306 日期】点日期快选条选中目标日，以 li.sel 回读验证。
+
+        12306 的 input#train_date 点开不弹日历面板（现有日历 DOM 直选必然失败），
+        真正的入口是它下方的快选条 #date_range（约 15 天，li 文本形如 "09-16 09-16 周三"）。
+        返回**补全年份后的 YYYY-MM-DD**（页面只给 MM-DD，而闸要拿它和任务卡比），
+        失败返回 None（调用方回退视觉路径）。
+        """
+        mmdd = f"{t_month:02d}-{t_day:02d}"
+        full = f"{self._infer_12306_year(t_month):04d}-{mmdd}"
+        logger.info(f"[date-12306] 主策略：日期快选条点选 {mmdd}")
+        try:
+            box = await page.evaluate(
+                """(mmdd) => {
+                    const hit = [...document.querySelectorAll('#date_range li')]
+                        .find(li => (li.textContent || '').trim().startsWith(mmdd));
+                    if (!hit) return null;
+                    const s = hit.querySelector('span') || hit;
+                    const r = s.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return null;
+                    return { x: Math.round(r.x + r.width / 2),
+                             y: Math.round(r.y + r.height / 2) };
+                }""",
+                mmdd,
+            )
+            if box:
+                await page.mouse.click(box["x"], box["y"])
+                await asyncio.sleep(0.8)
+                if await self._read_12306_selected_date(page) == mmdd:
+                    return full
+                logger.info(f"[date-12306] 快选条点击后 li.sel 未命中 {mmdd}")
+            else:
+                logger.info(f"[date-12306] 快选条中无 {mmdd}（可能超出 15 天窗口）")
+            if await self._type_12306_date(page, t_month, t_day):
+                return full
+        except Exception as e:
+            logger.warning(f"[date-12306] 日期选择异常: {e}")
+        return None
+
     async def _select_date_from_calendar(
         self, page, t_month: Optional[int], t_day: int
     ) -> Optional[str]:
@@ -2993,6 +3246,62 @@ class BrowserUseTool(BaseTool, Generic[Context]):
         except Exception:
             return ""
 
+    async def _select_12306_station(
+        self, page, is_destination: bool, city: str
+    ) -> Optional[str]:
+        """12306 车站选择：输入城市 → 真实鼠标点候选项 → 校验隐藏电码非空。
+
+        成功信号是**电码非空且文本框等于目标城市**，不是"文本框看起来对了"——
+        直接回车会留下空电码（查询静默无反应），点到高亮项会选成别的站
+        （实测点"北京"候选得到"北京北"/VAP）。这两种情况都只能靠校验发现，故失败重试。
+
+        候选列表是**两个车站框共享的同一个 `div[id^="citem_"]` 列表**，它绑定在
+        "最后一次被点的输入框"上：刚从出发地切到到达地时，列表里往往还是出发地的城市，
+        此时按城市名找不到候选（`_click_city_option` 返回 False）。这种"找不到候选"
+        **不能当作无事发生继续走**——一旦后续操作使输入框失焦，12306 的 blur 处理器会
+        把当前高亮项提交成结果（实测 Blur 提交了错误的 北京北/VAP）。所以这里必须
+        显式重绑：Escape 关掉旧列表 → 重新点一次输入框 → 列表按框内文本重渲染后再找。
+        """
+        label = "到达" if is_destination else "出发"
+        input_sel = "#toStationText" if is_destination else "#fromStationText"
+        for attempt in range(1, 4):
+            try:
+                await page.keyboard.press("Escape")
+                loc = page.locator(input_sel).first
+                await loc.click(timeout=3000)
+                await page.wait_for_timeout(300)
+                await loc.fill("")
+                await loc.type(city, delay=150)
+                await page.wait_for_timeout(1800)
+                clicked = await self._click_city_option(page, city)
+                if not clicked:
+                    # 候选列表还绑在另一个车站框上 → Escape 后重新点击本框让它重绑，
+                    # 列表会按框内已有的城市文本重新渲染
+                    logger.info(f"[type] 12306 {label}站列表未含'{city}'，重绑候选列表")
+                    await page.keyboard.press("Escape")
+                    await page.wait_for_timeout(200)
+                    await loc.click(timeout=3000)
+                    await page.wait_for_timeout(1200)
+                    clicked = await self._click_city_option(page, city)
+                if clicked:
+                    await page.wait_for_timeout(800)
+                else:
+                    # 关掉已"上膛"的高亮项，避免失焦时 blur 把它提交上去
+                    await page.keyboard.press("Escape")
+                    logger.warning(f"[type] 12306 {label}站未找到'{city}'候选项（第 {attempt} 次）")
+                text_val, code = await self._read_12306_station(page, is_destination)
+                if code and text_val.strip() == city:
+                    logger.info(f"[type] 12306 {label}站已选定: {text_val}（电码 {code}）")
+                    return text_val
+                logger.warning(
+                    f"[type] 12306 {label}站第 {attempt} 次未选定"
+                    f"（文本框='{text_val}' 电码='{code}'），重试"
+                )
+            except Exception as e:
+                logger.warning(f"[type] 12306 {label}站选择异常（第 {attempt} 次）: {e}")
+        logger.warning(f"[type] 12306 {label}站 3 次均未选定，回退视觉兜底")
+        return None
+
     async def _select_city_from_dropdown(
         self, page, is_destination: bool, city: str
     ) -> Optional[str]:
@@ -3001,6 +3310,9 @@ class BrowserUseTool(BaseTool, Generic[Context]):
         对预填值和空值城市框都有效（qunar/同程均实测通过）。热门城市直接可选；
         若目标不在热门列表则输入过滤后再点。返回回读值（成功时含目标城市），失败返回 None。
         """
+        if self._is_12306(page):
+            return await self._select_12306_station(page, is_destination, city)
+
         sel = await self._find_city_input_selector(page, is_destination)
         if not sel:
             logger.info(f"[type] 未定位到{'到达' if is_destination else '出发'}城市输入框")
@@ -3065,11 +3377,19 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                 )
                 if target:
                     t_month, t_day = target
-                    logger.info(f"[type] 日期输入，主策略：日历DOM直选 {t_month}月{t_day}日")
-                    dom_val = await self._select_date_from_calendar(page, t_month, t_day)
+                    dom_val = None
+                    if self._is_12306(page) and t_month:
+                        # 12306 没有日历弹层，走它自己的日期快选条
+                        dom_val = await self._select_date_12306(page, t_month, t_day)
+                    if not dom_val:
+                        logger.info(f"[type] 日期输入，主策略：日历DOM直选 {t_month}月{t_day}日")
+                        dom_val = await self._select_date_from_calendar(
+                            page, t_month, t_day
+                        )
                     if dom_val:
                         self._record_finding(f"已选择 出发日期 = {dom_val}")
                         self._reset_url_counter(page.url)
+                        self._last_card_actual = dom_val
                         return ToolResult(
                             output=f"[type] 已选择 '{element_description}' = '{text}' | ✓ 日历DOM选择+回读验证: {dom_val}"
                         )

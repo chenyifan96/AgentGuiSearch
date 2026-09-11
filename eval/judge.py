@@ -6,10 +6,11 @@
 1. has_answer      terminate 给出了实质答案（非兜底文案/步数拼接）
 2. date_correct    目标日期出现在答案中
 3. price_present   答案中含具体价格（allow_no_price 用例：日期正确且明确
-                   说明未开售/暂无时可豁免，见 judge_case）
+                   说明未开售/暂无时可豁免；allow_availability 用例（火车票）：
+                   日期正确且含车次+余票状态时可豁免，见 judge_case）
 
 质量三项用于分层（不影响通过与否）：
-4. first_line_direct   第一行直接给出"目标日期 + 价格"
+4. first_line_direct   第一行直接给出"目标日期 + 价格"（或火车票的日期+余票）
 5. steps_ok            步数 ≤ max_steps（默认 12）
 6. tokens_ok           token ≤ max_tokens（默认 10 万）
 
@@ -28,6 +29,12 @@ _FALLBACK_MARKERS = (
 # 未开售/无数据说明标记：allow_no_price 用例豁免价格项的依据
 # （远期日期航司未开售，价格客观不存在；样本取自 2026-09-08 cross-year 真实运行答案）
 _NO_DATA_MARKERS = ("暂无符合", "未开售", "尚未开售", "尚未开放售票", "尚未放出", "未放出")
+
+# 火车票余票标记：allow_availability 用例豁免价格项的依据
+# （12306 官方列表只显示余票状态不显示票价；样本取自 2026-09-11 12306 真实结果页：
+#   "二等座：有"、"商务座：候补"、G547/G1 等车次号）
+_TRAIN_NO_RE = re.compile(r"[GDCKTZ]\d{1,4}")
+_AVAILABILITY_MARKERS = ("有票", "余票", "充足", "候补", "无票")
 
 
 def extract_dates(text: str) -> List[Tuple[int, int]]:
@@ -71,6 +78,19 @@ def extract_prices(text: str) -> List[int]:
     return prices
 
 
+def has_availability(text: str) -> bool:
+    """判断答案是否含火车票余票信息（车次号 + 余票状态词同时出现）。
+
+    车次号（G/D/C/K/T/Z+数字）排除"只写了句有票"的空泛回答；
+    余票状态词含"无票"——全部无票同样是完整、诚实的查询结果。
+    """
+    if not text:
+        return False
+    return bool(_TRAIN_NO_RE.search(text)) and any(
+        m in text for m in _AVAILABILITY_MARKERS
+    )
+
+
 def get_first_line(answer: str) -> str:
     """取第一个非空行（判"第一行直答"用）。"""
     if not answer:
@@ -100,12 +120,16 @@ def judge_case(
     max_steps: int = 12,
     max_tokens: int = 100000,
     allow_no_price: bool = False,
+    allow_availability: bool = False,
 ) -> dict:
-    """对单个用例判分。返回 {status, passed, checks, fail_reasons, no_data}。
+    """对单个用例判分。返回 {status, passed, checks, fail_reasons, no_data, avail}。
 
     steps/tokens 传 None 表示该项未采集（判分跳过，不影响 status）。
     allow_no_price=True：答案含正确目标日期且明确说明未开售/暂无
     （_NO_DATA_MARKERS）时豁免 price_present——用于远期未开售用例。
+    allow_availability=True：火车票用例——12306 官方列表只显示余票不显示票价，
+    答案含正确目标日期且含车次+余票状态（has_availability）时豁免 price_present
+    （first_line_direct 同口径豁免）。
     """
     target = (target_month, target_day)
     first = get_first_line(answer)
@@ -113,12 +137,19 @@ def judge_case(
     no_data = allow_no_price and target in extract_dates(answer) and any(
         m in answer for m in _NO_DATA_MARKERS
     )
+    # 余票豁免（火车票）：必须日期匹配 + 车次号 + 余票状态词
+    avail = allow_availability and target in extract_dates(answer) and has_availability(
+        answer
+    )
     checks = {
         "has_answer": has_real_answer(answer),
         "date_correct": target in extract_dates(answer),
-        "price_present": len(extract_prices(answer)) > 0,
+        "price_present": len(extract_prices(answer)) > 0 or avail,
         "first_line_direct": target in extract_dates(first)
-        and len(extract_prices(first)) > 0,
+        and (
+            len(extract_prices(first)) > 0
+            or (allow_availability and has_availability(first))
+        ),
         "steps_ok": None if steps is None else steps <= max_steps,
         "tokens_ok": None if tokens is None else tokens <= max_tokens,
     }
@@ -146,4 +177,5 @@ def judge_case(
         "checks": checks,
         "fail_reasons": fail_reasons,
         "no_data": no_data,
+        "avail": avail,
     }
