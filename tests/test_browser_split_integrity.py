@@ -37,6 +37,7 @@ _MIXIN_METHODS = [
     "_vision_analyze",
     "_select_date_from_calendar",
     "_select_city_from_dropdown",
+    "_select_12306_station",
 ]
 
 # 阶段 0（删死代码）之后、拆分之前的自有方法总数。

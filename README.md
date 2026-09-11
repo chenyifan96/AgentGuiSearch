@@ -170,8 +170,9 @@ app/intent/      意图引擎：spec（场景配置加载）· card（断言引�
 app/intent/domains/*.yaml   场景配置：字段 / 绑定规则 / 断言 / 执行要点
 Prompt/          所有提示词与场景配置的 YAML（改提示词不用动代码，重启生效）
 app/agent/       Agent 循环（base / toolcall）+ Manus 浏览器状态注入
-app/tool/        GUI 自动化层：browser_use_tool.py（内核，1.9k 行）+ browser/（拆分出的
-                 vision 视觉组、form_date 日期原语、form_city 城市原语、_common 共享
+app/tool/        GUI 自动化层：browser_use_tool.py（内核，1.7k 行）+ browser/（拆分出的
+                 vision 视觉组、form_date 日期原语、form_city 城市原语、sites/kyfw12306
+                 站点配方、_common 共享
                  工具）；其余为通用工具
 app/llm.py       LLM 封装（多模态 / 推理模型识别）
 app/config.py    配置单例（config/config.toml）
