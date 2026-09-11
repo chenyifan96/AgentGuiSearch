@@ -404,49 +404,6 @@ class BrowserUseTool(
 
                     page = await context.get_current_page()
 
-                    # 检查是否是日期选择器中的日期元素
-                    if hasattr(self, '_date_picker_element_map') and index in self._date_picker_element_map:
-                        # 这是日期选择器中的日期元素，使用坐标或 JavaScript 点击
-                        date_info = self._date_picker_element_map[index]
-                        rect = date_info.get('rect', {})
-                        date_text = date_info.get('text', '')
-                        logger.info(f"📅 点击日期选择器中的日期元素 (index {index}, 日期: {date_text})")
-
-                        if rect and rect.get('width', 0) > 0 and rect.get('height', 0) > 0:
-                            # 使用坐标点击
-                            x = rect.get('x', 0) + rect.get('width', 0) / 2
-                            y = rect.get('y', 0) + rect.get('height', 0) / 2
-                            await page.mouse.click(x, y)
-                            await asyncio.sleep(0.5)
-                            return ToolResult(output=f"Clicked date picker element at index {index} (date: {date_text})")
-                        else:
-                            # 使用 JavaScript 点击
-                            click_js = f"""
-                            (function() {{
-                                const calendarModal = document.querySelector('.calendar-modal, .date-picker-wrapper');
-                                if (!calendarModal) return false;
-
-                                const dateElements = calendarModal.querySelectorAll('.date-day:not(.date-disabled):not(.disabled)');
-                                const targetDate = '{date_text}';
-
-                                for (let el of dateElements) {{
-                                    const dateSpan = el.querySelector('.date-d, [class*="date-d"]');
-                                    const dateText = dateSpan ? dateSpan.textContent.trim() : el.textContent.trim();
-                                    if (dateText === targetDate) {{
-                                        el.click();
-                                        return true;
-                                    }}
-                                }}
-                                return false;
-                            }})();
-                            """
-                            clicked = await page.evaluate(click_js)
-                            if clicked:
-                                await asyncio.sleep(0.5)
-                                return ToolResult(output=f"Clicked date picker element at index {index} (date: {date_text})")
-                            else:
-                                return ToolResult(error=f"Failed to click date picker element at index {index}")
-
                     # 获取点击前的状态（用于调试日期选择器）
                     try:
                         state_before = await context.get_state()
