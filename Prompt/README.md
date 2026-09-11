@@ -8,7 +8,8 @@
 |---|---|---|
 | `manus.yaml` | `app/prompt/manus.py` | Manus agent（主 agent）的 system/next_step |
 | `browser.yaml` | `app/prompt/browser.py` | 浏览器专用 agent |
-| `browser_use.yaml` | `app/tool/browser_use_tool.py` | GUI 自动化工具的提示词（GUI-Plus 操作/驾驶/分析等） |
+| `browser_use.yaml` | `app/tool/browser_use_tool.py` + `app/tool/browser/vision.py` | GUI 自动化工具的提示词（元素匹配 / GUI-Plus 操作·驾驶·分析 / 提取） |
+| `intent.yaml` | `app/intent/extractor.py` | 意图识别：自然语言 → `IntentCard` 的抽取提示词 |
 | `mcp.yaml` | `app/prompt/mcp.py` | MCP agent |
 | `planning.yaml` | `app/prompt/planning.py` | 多 agent 规划 flow |
 | `swe.yaml` | `app/prompt/swe.py` | SWE agent |

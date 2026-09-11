@@ -7,7 +7,7 @@
 - **意图引擎（配置驱动场景卡）**：一次结构化 LLM 调用把自然语言请求解析成 `IntentCard`（城市 / 日期等基准值）。**领域路由不靠分类器，而靠"模型主动选哪个工具"**——每个场景由 YAML 动态生成 `submit_flight_query` / `submit_train_query`，模型的工具选择本身就是意图分类。新增场景 = 加一份 `app/intent/domains/*.yaml`，不改代码。
 - **统一校验闸（回读验证）**：卡片作为"基准"贯穿全程，每次操作后用**页面实际回读值**对卡校验（城市 / 日期 / 搜索 URL 参数），命中即注入 `✓ / ⚠️` 回执。闸统一挂在工具分发层出口，因此视觉兜底、失败路径**也自动被覆盖**。
 - **视觉驾驶**：`vision_task` 把整个子任务（如"填写机票搜索表单：出发城市北京，到达城市上海"）交给阿里 **GUI-Plus** 视觉代理循环执行：截图 → 返回动作（`CLICK`/`TYPE`/`SCROLL`/… 含像素坐标）→ 执行 → 看新截图自动纠偏，直到完成。
-- **智能点击/输入（两层降级）**：`click` / `type` 只需自然语言描述目标元素，内部依次降级——① **站点/通用配方**（针对具体站点实测出的 DOM 策略：12306 用真实鼠标点车站候选并校验隐藏电码，qunar 走日历 DOM 直选）→ ② **视觉兜底**（GUI-Plus 截图定位像素坐标）。
+- **智能点击/输入（逐层降级）**：`click` / `type` 只需自然语言描述目标元素。`click` **两层**——① **站点/通用配方**（日期：12306 快选条 / 日历 DOM 直选；搜索按钮：直点 `<input type=submit>`，12306 因原地 AJAX 而轮询结果表、其他站以 URL 是否跳转为判据；其余走 Playwright 文字精确/包含匹配）→ ② **视觉兜底**（GUI-Plus 截图定位像素坐标）。`type` **三层**——站点配方之外，普通文本多一层 **JS 收集可见输入框 → 主 LLM 选索引 → 点中心**，再落到视觉兜底。
 - **双保险防跑偏**：提示词层硬性规则（拿到价格立即 terminate、同一操作 2 次无效必须换策略、连续 2 平台进不了表单即止损）+ 代码层硬拦截（循环计数器直接拒绝、表单已填未搜索禁止跳站、空页面自动拉黑、可疑编造数据不进最终答案）。
 - **进度便签**：城市已输入、价格已发现、站点被拦截等事实记入 `_findings`，每轮注入提示词，防止 Agent 重复劳动。
 - **Web UI**：FastAPI + SSE 流式展示 Agent 的思考与工具调用过程。
@@ -170,7 +170,8 @@ app/intent/      意图引擎：spec（场景配置加载）· card（断言引�
 app/intent/domains/*.yaml   场景配置：字段 / 绑定规则 / 断言 / 执行要点
 Prompt/          所有提示词与场景配置的 YAML（改提示词不用动代码，重启生效）
 app/agent/       Agent 循环（base / toolcall）+ Manus 浏览器状态注入
-app/tool/        browser_use_tool.py 为核心 GUI 自动化层，其余为通用工具
+app/tool/        GUI 自动化层：browser_use_tool.py（内核，2.5k 行）+ browser/（拆分出的
+                 vision 视觉组、_common 共享工具）；其余为通用工具
 app/llm.py       LLM 封装（多模态 / 推理模型识别）
 app/config.py    配置单例（config/config.toml）
 app/flow/        多 Agent 规划流程
@@ -185,14 +186,15 @@ main.py --prompt "…"
   └─ Manus.run()                          OpenManus 原生循环
        └─ think()   app/agent/manus.py    首轮惰性建卡 → 每轮注入浏览器状态与卡基准
             └─ BrowserUseTool.execute()   app/tool/browser_use_tool.py
-                 ├─ click / type  → _click() / _type() 两层降级 → 出口挂闸
+                 ├─ click / type  → _click() / _type() 逐层降级 → 出口挂闸
                  ├─ vision_task   → GUI-Plus 视觉代理循环
                  └─ 标准动作       → go_to_url / extract_content / scroll / …
 ```
 
 ### 浏览器工具层的三档动作
 
-- **`click` / `type`**：自然语言描述目标元素，内部两层降级——**站点/通用配方**（如 12306：真实鼠标点击车站候选 → 校验隐藏电码非空 → 日期走快选条 → 查询后轮询结果行数；qunar：日历 DOM 直选）→ **视觉兜底**（GUI-Plus 截图 → 像素坐标）；
+- **`click`**：自然语言描述目标元素，内部两层降级——**站点/通用配方**（日期走 12306 快选条 / 日历 DOM 直选；搜索按钮直点 `submit` 元素，12306 校验隐藏电码非空后轮询结果行数、其他站验证 URL 跳转；其余元素走 Playwright 文字匹配）→ **视觉兜底**（GUI-Plus 截图 → 像素坐标）；
+- **`type`**：**三层降级**——同样先试站点配方（日期、城市下拉：点开下拉直接点目标城市）→ 普通文本走 **JS 收集可见输入框 → 主 LLM 选索引 → 点中心** → **视觉兜底**（点击后回读活动输入框验证）；
 - **`vision_task`**：整个子任务交给 GUI-Plus 视觉代理循环驾驶（截图 → 动作 → 再截图纠偏），处理复杂控件 / 整表单；
 - **标准浏览器动作**：`go_to_url`、`click_element`、`extract_content`、滚动、下拉选择、标签页管理等。
 
