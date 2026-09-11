@@ -19,7 +19,9 @@
 """
 
 import ast
+import builtins
 import inspect
+import symtable
 import unittest
 from typing import Generic
 
@@ -33,6 +35,8 @@ _MIXIN_METHODS = [
     "_execute_vision_action",
     "_execute_vision_task",
     "_vision_analyze",
+    "_select_date_from_calendar",
+    "_select_city_from_dropdown",
 ]
 
 # 阶段 0（删死代码）之后、拆分之前的自有方法总数。
@@ -48,6 +52,29 @@ def _mixins():
     """
     mro = BrowserUseTool.__mro__
     return list(mro[1 : mro.index(BaseTool)])
+
+
+def _unresolved_globals(source: str, filename: str) -> list:
+    """source 里所有"按全局作用域解析、又无 import/定义可落"的名字。
+
+    漏 import 的症状是运行时 NameError——且只在那条路径被真实调用时才炸，
+    import 冒烟与常规测试都可能绿着漏过（阶段 1 实例：`execute` 侧的
+    `_repair_json_object` 只在 LLM 返回畸形 JSON 时才走到）。
+    """
+    st = symtable.symtable(source, filename, "exec")
+    free, bound = set(), set()
+
+    def walk(table):
+        for sym in table.get_symbols():
+            if sym.is_global():
+                free.add(sym.get_name())
+            if sym.is_assigned() or sym.is_imported() or sym.is_parameter():
+                bound.add(sym.get_name())
+        for child in table.get_children():
+            walk(child)
+
+    walk(st)
+    return sorted(free - bound - set(dir(builtins)))
 
 
 def _own_methods(cls):
@@ -198,6 +225,17 @@ class TestCrossModuleWiring(unittest.TestCase):
                 unresolved,
                 f"{module.__name__} 引用了无法在 BrowserUseTool 上解析的 self 属性: "
                 f"{sorted(unresolved)}（该属性是否被搬走或改名了？）",
+            )
+
+    def test_mixin_module_globals_resolve(self):
+        """G3 常驻化：mixin 模块里每个按全局解析的名字都必须有 import/定义。"""
+        for cls in _mixins():
+            module = inspect.getmodule(cls)
+            source = inspect.getsource(module)
+            unresolved = _unresolved_globals(source, module.__name__)
+            self.assertFalse(
+                unresolved,
+                f"{module.__name__} 存在未解析的全局名: {unresolved}（缺 import？）",
             )
 
     def test_mixin_modules_have_no_module_level_side_effect_import_needs(self):
