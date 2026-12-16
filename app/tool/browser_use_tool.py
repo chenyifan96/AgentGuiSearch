@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Generic, Optional, TypeVar
+from urllib.parse import urlparse
 
 from browser_use import Browser as BrowserUseBrowser
 from browser_use import BrowserConfig
@@ -18,11 +19,12 @@ from app.llm import LLM
 from app.logger import logger
 from app.prompt.loader import load_prompts
 from app.tool.base import BaseTool, ToolResult
-from app.tool.browser._common import _repair_json_object
+from app.tool.browser._common import _repair_json_object, _select_all_active_input
 from app.tool.browser.cards import CardsMixin
 from app.tool.browser.form_city import CityMixin
 from app.tool.browser.form_date import DateMixin
 from app.tool.browser.sites.kyfw12306 import Kyfw12306Mixin
+from app.tool.browser.sites.ly import LyMixin
 from app.tool.browser.vision import VisionMixin
 from app.tool.web_search import WebSearch
 
@@ -32,12 +34,49 @@ _BROWSER_DESCRIPTION = load_prompts("browser_use")["browser_description"]
 
 Context = TypeVar("Context")
 
+# 点击描述里出现这些词，说明目标是"文字旁边的控件"而不是文字本身
+# （如"价格日历右侧的翻页箭头"），不能按页面文字去点
+_PAGE_TEXT_STOP_WORDS = (
+    "箭头",
+    "右侧",
+    "左侧",
+    "左边",
+    "右边",
+    "上方",
+    "下方",
+    "旁边",
+    "输入框",
+    "下拉",
+    "翻页",
+)
+
+
+def _is_same_page(requested: str, final: str) -> bool:
+    """判断导航的最终地址是否仍是请求的页面（只比较协议、主机和路径，忽略末尾斜杠与查询参数）。"""
+    try:
+        a, b = urlparse(requested), urlparse(final)
+    except Exception:
+        return requested == final
+    return (a.scheme.lower(), a.netloc.lower(), a.path.rstrip("/")) == (
+        b.scheme.lower(),
+        b.netloc.lower(),
+        b.path.rstrip("/"),
+    )
+
+
+def _redirect_note(requested: str, final: Optional[str]) -> str:
+    """导航后的实际地址不是请求的页面时，返回附在工具输出里的重定向说明；同一页面返回空串。"""
+    if not final or _is_same_page(requested, final):
+        return ""
+    return f"⚠️ 页面发生了重定向：请求的是 {requested}，实际打开的是 {final}。" f"当前页面未必是目标页面，先确认它有没有需要的内容。"
+
 
 class BrowserUseTool(
     VisionMixin,
     DateMixin,
     CityMixin,
     Kyfw12306Mixin,
+    LyMixin,
     CardsMixin,
     BaseTool,
     Generic[Context],
@@ -62,8 +101,9 @@ class BrowserUseTool(
                     "switch_tab",
                     "open_tab",
                     "close_tab",
+                    "vision_task",
                 ],
-                "description": "要执行的浏览器操作。推荐使用 click（点击元素）和 type（输入文本）",
+                "description": "要执行的浏览器操作。推荐使用 click（点击元素）和 type（输入文本）；vision_task 是最后手段，仅在 click / type 都搞不定时使用",
             },
             "url": {
                 "type": "string",
@@ -95,7 +135,7 @@ class BrowserUseTool(
             },
             "goal": {
                 "type": "string",
-                "description": "用于 'extract_content' 操作的提取目标",
+                "description": "用于 'extract_content' 的提取目标，或 'vision_task' 要完成的任务目标",
             },
         },
         "required": ["action"],
@@ -112,6 +152,7 @@ class BrowserUseTool(
             "switch_tab": ["tab_id"],
             "open_tab": ["url"],
             "close_tab": [],
+            "vision_task": ["goal"],
         },
     }
 
@@ -364,6 +405,12 @@ class BrowserUseTool(
                     output = f"Navigated to {url}"
                     if url != original_url:
                         output += " (日期已自动修正)"
+                    # 如实报告落地页：站点可能把请求重定向到别处（2026-12-16 实测
+                    # flight.qunar.com 被重定向到 www.qunar.com 品牌页，上面仍回显请求地址，
+                    # agent 以为已到达机票页，又花了 6 步等待和重试）
+                    redirect_note = _redirect_note(url, page.url)
+                    if redirect_note:
+                        output += "\n" + redirect_note
                     if card_notes:
                         output += "\n" + "\n".join(card_notes)
                     return ToolResult(output=output)
@@ -844,7 +891,7 @@ class BrowserUseTool(
                     const textOf = (el) => (el.value || el.textContent || el.title || '').trim();
                     const exclude = ['订单', '查看', '历史', '记录', '登录', '注册', '收藏'];
                     const cands = Array.from(document.querySelectorAll(
-                        'input[type="submit"], button[type="submit"], button, a, [role="button"], [class*="search"], [class*="btn"]'
+                        'input[type="submit"], button[type="submit"], button, a, [role="button"], [class*="search"], [class*="btn"], [class*="button"]'
                     )).filter(isVisible);
                     // 第一轮：精确匹配 搜索/查询/search
                     for (const el of cands) {
@@ -943,7 +990,10 @@ class BrowserUseTool(
                         dom_val = await self._select_date_12306(page, t_month, t_day)
                     if not dom_val:
                         dom_val = await self._select_date_from_calendar(
-                            page, t_month, t_day
+                            page,
+                            t_month,
+                            t_day,
+                            self._extract_target_year(element_description),
                         )
                     if dom_val:
                         self._record_finding(f"已选择 出发日期 = {dom_val}")
@@ -1048,6 +1098,12 @@ class BrowserUseTool(
             if is_search_like:
                 url_before = page.url
                 clicked = await self._click_submit_button(page)
+                if not clicked:
+                    # 没有标准 submit 元素的站点（如同程的搜索按钮是 div>span）：按页面文字点"搜索"
+                    hit = await self._click_page_text(page, element_description)
+                    if hit:
+                        await page.mouse.click(hit["x"], hit["y"])
+                        clicked = hit["text"]
                 if clicked:
                     await asyncio.sleep(2.5)  # 等待可能的页面跳转
                     url_after = page.url
@@ -1067,7 +1123,16 @@ class BrowserUseTool(
                             if self._intent_card
                             else []
                         )
-                        output = f"[click] 成功点击搜索按钮并触发跳转: {url_after[:80]}\n{note}"
+                        # 结果摘要（站点配方，见 sites/ly.py）：有的结果页正文排在导航菜单之后，
+                        # extract_content 只把页面文本的前 2000 字符交给 LLM，读不到价格
+                        digest = await self._read_ly_results_digest(page)
+                        if digest:
+                            output = (
+                                "[click] 搜索完成。以下即查询结果，可直接据此作答，无需再 extract_content：\n"
+                                f"{digest}"
+                            )
+                        else:
+                            output = f"[click] 成功点击搜索按钮并触发跳转: {url_after[:80]}\n{note}"
                         if card_notes:
                             output += "\n" + "\n".join(card_notes)
                         return ToolResult(output=output)
@@ -1119,6 +1184,20 @@ class BrowserUseTool(
             except Exception as e:
                 logger.debug(f"[click] Playwright locator 失败: {e}")
 
+            # 策略1.5: 按页面文字点击（元素文字出现在描述里即可，见 _click_page_text）
+            hit = await self._click_page_text(page, element_description)
+            if hit:
+                url_before = page.url
+                await page.mouse.click(hit["x"], hit["y"])
+                await asyncio.sleep(1.2)  # 等待页面跳转
+                if page.url != url_before:
+                    return ToolResult(
+                        output=f"[click] 已点击页面上的'{hit['text']}'，页面跳转到: {page.url}"
+                    )
+                return ToolResult(
+                    output=f"[click] 已点击页面上的'{hit['text']}'，URL 未变化（可能原地展开了内容，或点击未生效）"
+                )
+
             # 策略2: 回退到视觉模型
             logger.info(f"[click] JavaScript 未找到匹配元素，使用视觉模型")
             return await self._execute_vision_action(context, f"点击{element_description}", "click")
@@ -1127,6 +1206,54 @@ class BrowserUseTool(
             logger.error(f"[click] 点击失败: {e}")
             # 最终回退到视觉模型
             return await self._execute_vision_action(context, f"点击{element_description}", "click")
+
+    async def _click_page_text(self, page, element_description: str) -> Optional[dict]:
+        """按"页面文字"定位要点击的元素，返回 {text, x, y}，找不到返回 None（不执行点击）。
+
+        Playwright 的精确/包含匹配要求元素文字与描述几乎相等，而 agent 给出的描述往往是
+        "导航栏上的机票图标"这类说明。2026-12-16 实测：同程首页的"机票"入口因此两次落到
+        视觉模型，分别点中了"酒店"和网站 Logo。这里反过来，用页面上实际存在的短文字去匹配
+        描述：可点击元素的文字（2-12 字）完整出现在描述里即算候选，文字更长的优先（更具体），
+        其次是页面上位置更靠上的（导航栏）。
+        """
+        if any(word in element_description for word in _PAGE_TEXT_STOP_WORDS):
+            return None
+        try:
+            return await page.evaluate(
+                r"""(desc) => {
+                    const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+                    const norm = s => (s || '').replace(/\s+/g, '');
+                    const d = norm(desc);
+                    if (!d) return null;
+                    const clickableSel = 'a, button, [role="tab"], [role="button"], [role="menuitem"], [role="link"], label, [onclick], [class*="btn"], [class*="button"], [class*="tab"]';
+                    const clickable = el => {
+                        let node = el;
+                        for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
+                            if (node.matches(clickableSel)) return true;
+                        }
+                        return getComputedStyle(el).cursor === 'pointer';
+                    };
+                    const cands = [];
+                    for (const el of document.querySelectorAll('a, button, span, div, li, p, label, [role="tab"]')) {
+                        if (!vis(el)) continue;
+                        const t = norm(el.innerText || el.textContent || '');
+                        if (t.length < 2 || t.length > 12 || !/[一-龥A-Za-z]/.test(t)) continue;
+                        if (!d.includes(t) || !clickable(el)) continue;
+                        const r = el.getBoundingClientRect();
+                        cands.push({ text: t, top: r.y, area: r.width * r.height, el: el });
+                    }
+                    if (!cands.length) return null;
+                    cands.sort((a, b) => b.text.length - a.text.length || a.top - b.top || a.area - b.area);
+                    const best = cands[0];
+                    best.el.scrollIntoView({ block: 'center' });
+                    const r = best.el.getBoundingClientRect();
+                    return { text: best.text, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                }""",
+                element_description,
+            )
+        except Exception as e:
+            logger.debug(f"[click] 按页面文字定位失败: {e}")
+            return None
 
     # ---- 日期日历 DOM 直选（镜像城市选择器的三段式） ----
     # 背景：GUI-Plus 对去哪儿表单页的坐标点击系统性偏移 ~100px，日历根本打不开；
@@ -1166,7 +1293,11 @@ class BrowserUseTool(
                     if not dom_val:
                         logger.info(f"[type] 日期输入，主策略：日历DOM直选 {t_month}月{t_day}日")
                         dom_val = await self._select_date_from_calendar(
-                            page, t_month, t_day
+                            page,
+                            t_month,
+                            t_day,
+                            self._extract_target_year(text)
+                            or self._extract_target_year(element_description),
                         )
                     if dom_val:
                         self._record_finding(f"已选择 出发日期 = {dom_val}")
@@ -1350,7 +1481,7 @@ class BrowserUseTool(
                         logger.info(f"[type] JS匹配: [{idx}] at ({click_x:.0f}, {click_y:.0f})")
                         await page.mouse.click(click_x, click_y)
                         await asyncio.sleep(0.3)
-                        await page.keyboard.press("Control+a")
+                        await _select_all_active_input(page)  # 全选并清空旧值（macOS 上是 Cmd+A）
                         await asyncio.sleep(0.1)
                         await page.keyboard.type(text)
                         await asyncio.sleep(0.3)

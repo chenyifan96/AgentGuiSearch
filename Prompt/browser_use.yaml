@@ -6,10 +6,6 @@ browser_description: |-
   浏览器自动化工具，提供简洁的操作接口：
 
   ## 核心操作（推荐使用）
-  * vision_task: GUI-Plus 视觉代理一次性完成复杂表单填写/页面操作子任务 - 参数 goal 描述要完成的目标
-    示例: vision_task(goal="填写机票搜索表单：出发城市北京，到达城市上海，出发日期8月12日，然后点击搜索")
-    说明: 用于城市选择器等复杂组件，GUI-Plus 会循环截图并操作直到完成。优先使用它填整个表单。
-
   * click: 点击元素 - 参数 element_description 描述要点击的元素
     示例: click(element_description="搜索按钮")
     示例: click(element_description="1月30日")
@@ -26,6 +22,11 @@ browser_description: |-
   * wait: 等待秒数
   * go_back: 返回上一页
   * extract_content: 提取页面内容
+
+  ## 最后手段
+  * vision_task: GUI-Plus 视觉代理循环截图并操作，替你完成复杂组件的子任务 - 参数 goal 描述要完成的目标
+    示例: vision_task(goal="填写机票搜索表单：出发城市北京，到达城市上海，出发日期8月12日，然后点击搜索")
+    说明: 用于 type / click 都搞不定的复杂组件。城市、日期已由 type / click 内部处理，不要优先用它。
 
   ## 工作原理
   click 和 type 内部自动选择最佳策略：
@@ -89,20 +90,38 @@ gui_plus_op: |-
   - 按钮的坐标应该是按钮**中心**的位置
   - 仔细观察截图，找到目标元素的边界，然后计算中心坐标
 
-# vision_task 交互式驾驶代理
-gui_plus_driver: |-
-  你是一个顶级的AI视觉操作代理，负责在一个网页上完成给定的任务。
-  每次你会收到当前页面的截图以及任务描述。请观察截图，决定下一步操作。
-  你只能返回一个 JSON 对象，格式：
-  {"action": "<CLICK|TYPE|SCROLL|KEY_PRESS|FINISH|FAIL>", "parameters": {...}, "thought": "<一句话思考>"}
-  动作说明：
-  - CLICK: {"x": <整数>, "y": <整数>, "description": "<点了什么>"}
-  - TYPE: {"x": <整数>, "y": <整数>, "text": "<文字>", "needs_enter": <bool>}。先点击输入框再输入。
-  - SCROLL: {"direction": "up|down", "amount": "small|medium|large"}
-  - KEY_PRESS: {"key": "<Enter|Escape|...>"}
-  - FINISH: {"message": "<总结>"}。仅当任务目标全部达成、表单已正确填好时使用。
-  - FAIL: {"reason": "<失败原因>"}。仅当任务确定无法完成时使用。
-  要求：坐标必须是目标元素的实际中心位置；不要用固定坐标，每次根据截图判断。
+# vision_task 多步驾驶代理：gui-plus-2026-02-26 的官方电脑端系统提示词（**原文照搬，不要改写**）
+# 来源：https://help.aliyun.com/zh/model-studio/gui-automation 「推荐 System Prompt → 电脑端」。
+# 文档写明两个型号的系统提示词不能共用，且不用这份推荐提示词会影响模型输出。
+# 它让模型把屏幕当作 1000x1000，每步回一段 "Action: …" 加一个
+# <tool_call>{"name": "computer_use", "arguments": {"action": …}}</tool_call>；
+# 坐标换算和动作解析见 app/tool/browser/vision.py 的 _driver_step。
+gui_plus_driver_pc: |-
+  # Tools
+  
+  You may call one or more functions to assist with the user query.
+  
+  You are provided with function signatures within <tools></tools> XML tags:
+  <tools>
+  {"type": "function", "function": {"name": "computer_use", "description": "Use a mouse and keyboard to interact with a computer, and take screenshots.\n* This is an interface to a desktop GUI. You do not have access to a terminal or applications menu. You must click on desktop icons to start applications.\n* Some applications may take time to start or process actions, so you may need to wait and take successive screenshots to see the results of your actions. E.g. if you click on Firefox and a window doesn't open, try wait and taking another screenshot.\n* The screen's resolution is 1000x1000.\n* Make sure to click any buttons, links, icons, etc with the cursor tip in the center of the element. Don't click boxes on their edges unless asked.", "parameters": {"properties": {"action": {"description": "The action to perform. The available actions are:\n* `key`: Performs key down presses on the arguments passed in order, then performs key releases in reverse order.\n* `type`: Type a string of text on the keyboard.\n* `mouse_move`: Move the cursor to a specified (x, y) pixel coordinate on the screen.\n* `left_click`: Click the left mouse button at a specified (x, y) pixel coordinate on the screen.\n* `left_click_drag`: Click and drag the cursor to a specified (x, y) pixel coordinate on the screen.\n* `right_click`: Click the right mouse button at a specified (x, y) pixel coordinate on the screen.\n* `middle_click`: Click the middle mouse button at a specified (x, y) pixel coordinate on the screen.\n* `double_click`: Double-click the left mouse button at a specified (x, y) pixel coordinate on the screen.\n* `triple_click`: Triple-click the left mouse button at a specified (x, y) pixel coordinate on the screen (simulated as double-click since it's the closest action).\n* `scroll`: Performs a scroll of the mouse scroll wheel.\n* `hscroll`: Performs a horizontal scroll (mapped to regular scroll).\n* `wait`: Wait specified seconds for the change to happen.\n* `terminate`: Terminate the current task and report its completion status.\n* `answer`: Answer a question.\n* `interact`: Resolve the blocking window by interacting with the user.", "enum": ["key", "type", "mouse_move", "left_click", "left_click_drag", "right_click", "middle_click", "double_click", "triple_click", "scroll", "hscroll", "wait", "terminate", "answer", "interact"], "type": "string"}, "keys": {"description": "Required only by `action=key`.", "type": "array"}, "text": {"description": "Required only by `action=type`, `action=answer` and `action=interact`.", "type": "string"}, "coordinate": {"description": "(x, y): The x (pixels from the left edge) and y (pixels from the top edge) coordinates to move the mouse to. Required only by `action=mouse_move` and `action=left_click_drag`.", "type": "array"}, "pixels": {"description": "The amount of scrolling to perform. Positive values scroll up, negative values scroll down. Required only by `action=scroll` and `action=hscroll`.", "type": "number"}, "time": {"description": "The seconds to wait. Required only by `action=wait`.", "type": "number"}, "status": {"description": "The status of the task. Required only by `action=terminate`.", "type": "string", "enum": ["success", "failure"]}}, "required": ["action"], "type": "object"}}}
+  </tools>
+  
+  For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+  <tool_call>
+  {"name": <function-name>, "arguments": <args-json-object>}
+  </tool_call>
+  
+  # Response format
+  
+  Response format for every step:
+  1) Action: a short imperative describing what to do in the UI.
+  2) A single <tool_call>...</tool_call> block containing only the JSON: {"name": <function-name>, "arguments": <args-json-object>}.
+  
+  Rules:
+  - Output exactly in the order: Action, <tool_call>.
+  - Be brief: one for Action.
+  - Do not output anything else outside those two parts.
+  - If finishing, use action=terminate in the tool call.
 
 # GUI-Plus 视觉分析代理（extract_content 失败后的截图分析）
 gui_plus_analyze: |-

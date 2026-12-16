@@ -95,7 +95,10 @@ class TestLoadSpecs(unittest.TestCase):
 
     def test_flight_url_asserts_parsed(self):
         spec = get_spec("flight_query")
-        self.assertEqual(spec.url_asserts["departure_date"].param, "searchDepartureTime")
+        # 参数名来自同程结果页实测（2026-12-16）：
+        # /flights/itinerary/oneway/PEK-SHA?date=2026-12-20&from=北京&to=上海
+        self.assertEqual(spec.url_asserts["departure_date"].param, "date")
+        self.assertEqual(spec.url_asserts["departure"].param, "from")
         self.assertEqual(spec.url_asserts["arrival"].match, "contains")
 
     def test_spec_without_optional_sections(self):
@@ -114,7 +117,10 @@ class TestLoadSpecs(unittest.TestCase):
         notes = " ".join(get_spec("train_query").execution_notes)
         self.assertIn("kyfw.12306.cn", notes)  # 官方 12306 GUI 表单路径（实测）
         self.assertIn("禁止拼接", notes)  # 设计约束：全程真实表单，不拼结果页 URL
-        self.assertEqual(get_spec("flight_query").execution_notes, [])
+        # 机票 2026-12-16 起改走同程（去哪儿网页版已无机票搜索），执行要点同样进配置
+        flight_notes = " ".join(get_spec("flight_query").execution_notes)
+        self.assertIn("www.ly.com/flights/home", flight_notes)
+        self.assertIn("禁止拼接", flight_notes)
 
     def test_get_unknown_domain_returns_none(self):
         self.assertIsNone(get_spec("bus_query"))
@@ -208,14 +214,11 @@ class TestCheckValue(unittest.TestCase):
 
 
 class TestVerifyUrl(unittest.TestCase):
-    """搜索 URL 终闸：qunar 结果页 search* 参数对卡校验。"""
+    """搜索 URL 终闸：同程结果页的 date / from / to 参数对卡校验。"""
 
     URL = (
-        "https://flight.qunar.com/site/oneway/list.htm"
-        "?searchDepartureTime={date}"
-        "&searchDepartureAirport={dep}"
-        "&searchArrivalAirport={arr}"
-        "&nextTracks=1"
+        "https://www.ly.com/flights/itinerary/oneway/PEK-SHA"
+        "?date={date}&from={dep}&to={arr}&fromairport=&toairport="
     )
 
     def _url(self, date="2026-09-28", dep="北京", arr="西安"):
@@ -229,31 +232,31 @@ class TestVerifyUrl(unittest.TestCase):
     def test_date_mismatch_warns(self):
         # 日期点错格/带默认日期搜出去——URL 会暴露真相
         notes = make_flight_card().verify_url(self._url(date="2026-09-27"))
-        bad = [n for n in notes if "searchDepartureTime" in n]
+        bad = [n for n in notes if "URL date=" in n]
         self.assertEqual(len(bad), 1)
         self.assertIn("⚠️", bad[0])
         self.assertIn("2026-09-27", bad[0])
 
     def test_arrival_mismatch_warns(self):
         notes = make_flight_card().verify_url(self._url(arr="上海"))
-        bad = [n for n in notes if "searchArrivalAirport" in n]
+        bad = [n for n in notes if "URL to=" in n]
         self.assertEqual(len(bad), 1)
         self.assertIn("⚠️", bad[0])
 
     def test_city_param_with_suffix_still_matches(self):
-        # 真实 URL 城市参数常带机场码后缀，如 "北京(BJS)"
+        # contains 策略：城市参数带机场码后缀（如 "北京(BJS)"）时仍算一致
         notes = make_flight_card().verify_url(self._url(dep="北京(BJS)"))
-        dep_notes = [n for n in notes if "searchDepartureAirport" in n]
+        dep_notes = [n for n in notes if "from 与任务卡" in n]
         self.assertEqual(len(dep_notes), 1)
         self.assertIn("✓", dep_notes[0])
 
     def test_missing_field_value_skips_its_assert(self):
         notes = make_flight_card(arrival=None).verify_url(self._url())
-        self.assertFalse(any("searchArrivalAirport" in n for n in notes))
+        self.assertFalse(any("to 与任务卡" in n or "URL to=" in n for n in notes))
 
     def test_non_flight_url_returns_empty(self):
         card = make_flight_card()
-        self.assertEqual(card.verify_url("https://www.qunar.com/"), [])
+        self.assertEqual(card.verify_url("https://www.ly.com/flights/home"), [])
         self.assertEqual(card.verify_url(""), [])
         self.assertEqual(card.verify_url(None), [])
 
@@ -300,7 +303,8 @@ class TestSummary(unittest.TestCase):
     def test_partial_values_list_present_ones(self):
         s = make_flight_card(departure_date=None).summary()
         self.assertIn("出发城市", s)
-        self.assertNotIn("出发日期", s)
+        # 执行要点里也会提到"出发日期"这几个字，所以只看字段行是否存在
+        self.assertNotIn("- 出发日期:", s)
 
     def test_summary_appends_execution_notes(self):
         # 配置了执行要点的领域，summary 一并注入（无字段的领域不会走到这里）
@@ -311,8 +315,15 @@ class TestSummary(unittest.TestCase):
         s = card.summary()
         self.assertIn("执行要点", s)
         self.assertIn("kyfw.12306.cn", s)
-        # flight 未配 notes，summary 不应出现该小节
-        self.assertNotIn("执行要点", make_flight_card().summary())
+        self.assertIn("执行要点", make_flight_card().summary())
+        # 未配置执行要点的领域，summary 不出现该小节
+        bare = IntentCard(
+            spec=_parse_spec(
+                {"domain": "bare_query", "fields": {"departure": {"label": "出发城市"}}}
+            ),
+            values={"departure": "北京"},
+        )
+        self.assertNotIn("执行要点", bare.summary())
 
     def test_summary_line_has_domain_and_values(self):
         line = make_flight_card().summary_line()

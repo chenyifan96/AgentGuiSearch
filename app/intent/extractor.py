@@ -6,6 +6,7 @@ tool_choice=REQUIRED 强制结构化输出。提示词文案集中管理于 Prom
 """
 
 import json
+import re
 from datetime import date
 from typing import Dict, List, Optional
 
@@ -63,6 +64,45 @@ def clean_values(spec: IntentSpec, data: dict) -> Dict[str, Optional[str]]:
     return values
 
 
+# 查询里出现这些词，说明用户明确在说过去，不顺延
+_PAST_MARKERS = ("昨天", "前天", "上周", "上个月", "去年", "前年")
+# 写了年份的几种形式：2027年 / 2027-01-05 / 2027/1/5 / 2027.1.5
+_EXPLICIT_YEAR = re.compile(r"\d{4}\s*年|\d{4}[-/.]\d{1,2}")
+
+
+def roll_forward_undated(
+    values: Dict[str, Optional[str]], spec: IntentSpec, query: str, today: date
+) -> Dict[str, Optional[str]]:
+    """查询里没写年份的日期，如果落到了今天之前，顺延一年。
+
+    "1月5日"在 12 月说出口，指的几乎总是明年的 1 月 5 日。提示词让模型按"距今最近的一次"换算，
+    这里兜底：模型若仍按今年算，任务卡就成了一个过去的日期，而工具在日历里选中的是明年的日期，
+    两边对不上，agent 会认为任务没完成而放弃（2026-12-16 评测 colloquial 用例：卡上是
+    2026-01-05，日历选中并回读到 2027-01-05）。查询里写了年份，或明确在说过去的，不动。
+    """
+    if (
+        not query
+        or _EXPLICIT_YEAR.search(query)
+        or any(m in query for m in _PAST_MARKERS)
+    ):
+        return values
+    out = dict(values)
+    for name, fs in spec.fields.items():
+        if fs.ftype != "date" or not out.get(name):
+            continue
+        try:
+            parsed = date.fromisoformat(out[name])
+        except (TypeError, ValueError):
+            continue
+        if parsed >= today:
+            continue
+        try:
+            out[name] = parsed.replace(year=parsed.year + 1).isoformat()
+        except ValueError:  # 2 月 29 日
+            out[name] = parsed.replace(year=parsed.year + 1, day=28).isoformat()
+    return out
+
+
 async def build_intent_card(query: str, llm, today: Optional[date] = None) -> Optional[IntentCard]:
     """一次结构化 LLM 调用生成意图卡；任何失败返回 None（无卡模式，校验跳过）。"""
     today = today or date.today()
@@ -96,7 +136,8 @@ async def build_intent_card(query: str, llm, today: Optional[date] = None) -> Op
         if spec is None:
             return None  # 未知工具名（幻觉），保守放弃
         args = json.loads(call.function.arguments or "{}")
-        return IntentCard(spec=spec, values=clean_values(spec, args), raw_query=query)
+        values = roll_forward_undated(clean_values(spec, args), spec, query, today)
+        return IntentCard(spec=spec, values=values, raw_query=query)
     except Exception as e:
         logger.warning(f"[intent] 构建失败，降级为无卡模式: {e}")
         return None

@@ -38,12 +38,18 @@ _MIXIN_METHODS = [
     "_select_date_from_calendar",
     "_select_city_from_dropdown",
     "_select_12306_station",
+    "_read_ly_results_digest",
     "set_intent_card",
 ]
 
 # 阶段 0（删死代码）之后、拆分之前的自有方法总数。
 # 这个数字**故意写死**：拆分若搬丢一个方法，此处必须有人手动改一次。
-_EXPECTED_METHOD_COUNT = 55
+# 2026-12-16：55 → 60，新增内核方法 _click_page_text（按页面文字点击，视觉模型之前的降级层）、
+# form_date.py 的三个年份相关静态方法（_extract_target_year / _resolve_target_year /
+# _date_value_matches）、sites/ly.py 的 _read_ly_results_digest（同程机票结果页摘要）。
+# 2026-12-16 晚：60 → 62，sites/ly.py 新增 _is_ly 与 _click_ly_panel_city（同程城市面板点选：
+# 非热门城市要切拼音分页才看得见）。视觉层同日把驾驶协议换成快照版，方法一增一减，总数不变。
+_EXPECTED_METHOD_COUNT = 62
 
 
 def _mixins():

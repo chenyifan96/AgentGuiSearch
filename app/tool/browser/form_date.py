@@ -15,6 +15,7 @@ pydantic 字段或私有属性，类体内除 def 外不得有赋值或注解**�
 
 import asyncio
 import re
+from datetime import date
 from typing import Optional
 
 from app.logger import logger
@@ -38,6 +39,45 @@ class DateMixin:
             return (None, int(m.group(1)))  # 只有"日"没有月份
         return None
 
+    @staticmethod
+    def _extract_target_year(description: str) -> Optional[int]:
+        """从描述中提取显式写出的年份（"2027年1月16日" / "2027-01-16"）；没写年份返回 None。"""
+        m = re.search(r"(\d{4})\s*年\s*\d{1,2}\s*月", description or "")
+        if m:
+            return int(m.group(1))
+        m = re.search(r"(\d{4})[-/]\d{1,2}[-/]\d{1,2}", description or "")
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _resolve_target_year(t_month, t_day, explicit_year) -> Optional[int]:
+        """目标日期所在年份：描述里写了年份就用它；没写则取从今天起最近的一次（今年已过则明年）。"""
+        if explicit_year:
+            return explicit_year
+        if not t_month:
+            return None
+        today = date.today()
+        year = today.year
+        if (t_month, t_day) < (today.month, today.day):
+            year += 1
+        return year
+
+    @staticmethod
+    def _date_value_matches(val: Optional[str], t_year, t_month, t_day) -> bool:
+        """回读值是否就是目标日期：日必须一致，已知月份、年份时也必须一致。
+
+        只比月日会放过"翻过头"的日期：目标 12月20日 被选成 2027-12-20 也会报 ✓。
+        """
+        got = DateMixin._parse_month_day(val)
+        if not got or got[1] != t_day:
+            return False
+        if t_month is not None and got[0] != t_month:
+            return False
+        if t_year:
+            m = re.search(r"(\d{4})", val or "")
+            if m and int(m.group(1)) != t_year:
+                return False
+        return True
+
     async def _verify_date_selected(self, page, element_description: str) -> tuple:
         """日期点击后回读验证：读取页面真实日期值，与描述中的目标日期比对。
 
@@ -55,6 +95,9 @@ class DateMixin:
         if not target:
             return (True, "")
         t_month, t_day = target
+        t_year = self._resolve_target_year(
+            t_month, t_day, self._extract_target_year(element_description)
+        )
 
         await asyncio.sleep(1.0)  # 等待日历组件把选中值写回输入框
 
@@ -108,7 +151,9 @@ class DateMixin:
             if not got:
                 continue
             g_month, g_day = got
-            if (g_month, g_day) == (t_month, t_day):
+            if (g_month, g_day) == (t_month, t_day) and self._date_value_matches(
+                str(val), t_year, t_month, t_day
+            ):
                 return (True, str(val))
             if t_month is None and g_day == t_day:  # 描述只有"20号"，比对日即可
                 return (True, str(val))
@@ -173,7 +218,7 @@ class DateMixin:
         try:
             return await page.evaluate(
                 """() => {
-                    const panels = document.querySelectorAll('[class*="datepicker"], [class*="calendar"]');
+                    const panels = document.querySelectorAll('[class*="datepicker"], [class*="calendar"], [class*="date-picker"], [class*="picker-panel"]');
                     for (const el of panels) {
                         const r = el.getBoundingClientRect();
                         if (r.width < 200 || r.height < 150) continue;  // 只认大面板
@@ -193,8 +238,8 @@ class DateMixin:
         except Exception:
             return None
 
-    async def _click_calendar_next(self, page) -> bool:
-        """点击日历面板的"下月"箭头。返回是否点到。
+    async def _click_calendar_next(self, page, backward: bool = False) -> bool:
+        """点击日历面板的"下月"箭头（backward=True 时点"上月"）。返回是否点到。
 
         选择器按可靠性排序：qunar 的 onclick 内嵌 '+1M' > chevron-right 图标 >
         通用 class 含 next 的小元素。（实测 qunar 箭头是 span.chevron-right，
@@ -202,25 +247,39 @@ class DateMixin:
         """
         try:
             return await page.evaluate(
-                """() => {
-                    const panels = document.querySelectorAll('[class*="datepicker"], [class*="calendar"]');
+                """(backward) => {
+                    const panels = document.querySelectorAll('[class*="datepicker"], [class*="calendar"], [class*="date-picker"], [class*="picker-panel"]');
                     for (const el of panels) {
                         const r = el.getBoundingClientRect();
                         if (r.width < 200 || r.height < 150) continue;
                         if (el.querySelectorAll('td, [class*="day"]').length < 28) continue;
-                        const arrows = el.querySelectorAll(
-                            "[onclick*='+1M'], [class*='chevron-right'], [class*='next']"
-                        );
-                        for (const a of arrows) {
-                            const ar = a.getBoundingClientRect();
-                            if (ar.width > 0 && ar.width < 80 && ar.height > 0 && ar.height < 80) {
-                                a.click(); return true;
+                        // 箭头按可靠性依次尝试。Element UI（同程机票表单）的"下一年 / 上一年"按钮
+                        // 排在"下月 / 上月"之前、class 同样含 next / prev，所以按月翻的箭头要先于
+                        // 通用规则单独匹配
+                        const arrowSelectors = backward ? [
+                            "[onclick*='-1M']",
+                            "[class*='chevron-left']",
+                            "[class*='arrow-left']:not([class*='d-arrow'])",
+                            "[class*='prev']"
+                        ] : [
+                            "[onclick*='+1M']",
+                            "[class*='chevron-right']",
+                            "[class*='arrow-right']:not([class*='d-arrow'])",
+                            "[class*='next']"
+                        ];
+                        for (const sel of arrowSelectors) {
+                            for (const a of el.querySelectorAll(sel)) {
+                                const ar = a.getBoundingClientRect();
+                                if (ar.width > 0 && ar.width < 80 && ar.height > 0 && ar.height < 80) {
+                                    a.click(); return true;
+                                }
                             }
                         }
                         return false;
                     }
                     return false;
-                }"""
+                }""",
+                bool(backward),
             )
         except Exception:
             return False
@@ -238,12 +297,12 @@ class DateMixin:
             return await page.evaluate(
                 """(args) => {
                     const { month, day } = args;
-                    const panels = document.querySelectorAll('[class*="datepicker"], [class*="calendar"]');
+                    const panels = document.querySelectorAll('[class*="datepicker"], [class*="calendar"], [class*="date-picker"], [class*="picker-panel"]');
                     for (const el of panels) {
                         const r = el.getBoundingClientRect();
                         if (r.width < 200 || r.height < 150) continue;
                         if (el.querySelectorAll('td, [class*="day"]').length < 28) continue;
-                        const exact = [], textual = [];
+                        const exact = [], textual = [], textualOther = [];
                         for (const c of el.querySelectorAll('td, [class*="day"]')) {
                             const cr = c.getBoundingClientRect();
                             if (!(cr.width > 0 && cr.height > 0)) continue;
@@ -260,9 +319,12 @@ class DateMixin:
                             const disabled = /disable/i.test(c.getAttribute('data-info') || '') ||
                                              /disable/i.test(c.className || '');
                             if (disabled) continue;
-                            if ((c.innerText || '').trim() === String(day)) textual.push(pos);
+                            // 当月的格子排在补位格（上/下月的日期）前面：补位格同样可点，会选中相邻月
+                            if ((c.innerText || '').trim() === String(day)) {
+                                (/prev-month|next-month|other-month|prevmonth|nextmonth/i.test(c.className || '') ? textualOther : textual).push(pos);
+                            }
                         }
-                        return exact.length ? exact : textual;
+                        return exact.length ? exact : textual.concat(textualOther);
                     }
                     return [];
                 }""",
@@ -282,7 +344,7 @@ class DateMixin:
             return await page.evaluate(
                 """(args) => {
                     const { month, day } = args;
-                    const panels = document.querySelectorAll('[class*="datepicker"], [class*="calendar"]');
+                    const panels = document.querySelectorAll('[class*="datepicker"], [class*="calendar"], [class*="date-picker"], [class*="picker-panel"]');
                     for (const el of panels) {
                         if (el.querySelectorAll('td, [class*="day"]').length < 28) continue;
                         for (const c of el.querySelectorAll('td, [class*="day"]')) {
@@ -312,7 +374,7 @@ class DateMixin:
         return None
 
     async def _select_date_from_calendar(
-        self, page, t_month: Optional[int], t_day: int
+        self, page, t_month: Optional[int], t_day: int, t_year: Optional[int] = None
     ) -> Optional[str]:
         """【DOM 直选日期】点开日期输入框的日历，直接点目标日的格子，回读输入框验证。
 
@@ -328,6 +390,14 @@ class DateMixin:
           （td onclick 内嵌精确日期，el.click() 触发内联处理器），坐标点击只做兜底。
         """
         # 1. 真实鼠标点击日期输入框打开日历（DOM click 打不开，实测踩坑）
+        # 目标年份：描述里写了就用它，没写则取从今天起最近的一次。翻页和回读都带上年份，
+        # 否则 12月20日 可能被选成下一年的 12月20日 而工具仍报 ✓
+        t_year = self._resolve_target_year(t_month, t_day, t_year)
+        target_label = (
+            f"{t_year}年{t_month}月{t_day}日"
+            if (t_year and t_month)
+            else f"{t_month}月{t_day}日"
+        )
         if await self._operate_date_input(page, do_click=True) is None:
             logger.info("[date-dom] 未定位到日期输入框")
             return None
@@ -344,14 +414,25 @@ class DateMixin:
             logger.info("[date-dom] 点击输入框后未出现日历面板（非标准日历组件）")
             return None
 
-        # 3. 点"下月"箭头直到面板包含目标月（qunar 追加列/传统翻页器均适用；
-        #    月份头解析不出或无月份目标时跳过，best effort）
+        # 3. 翻到面板包含目标月。目标年份已知时按 (年, 月) 比较，必要时往前翻——有的日历
+        #    打开时停在"上次选中的月份"而不是当月。2026-12-16 同程实测：选完 2027年1月15日
+        #    再选 12月20日，只往后翻会翻到 2027 年 12 月，月日全对、年份错了。
+        #    （qunar 追加列/传统翻页器同样适用；月份头解析不出或无月份目标时跳过，best effort）
+        target = (t_year, t_month) if (t_month and t_year) else None
         if t_month:
-            for _ in range(13):
-                months = [m for _, m in (panel.get("months") or [])]
-                if not months or t_month in months:
+            for _ in range(18):
+                keys = [tuple(m) for m in (panel.get("months") or [])]
+                if not keys:
                     break
-                if not await self._click_calendar_next(page):
+                if target:
+                    if target in keys:
+                        break
+                    backward = target < min(keys)
+                else:
+                    if t_month in [m for _, m in keys]:
+                        break
+                    backward = False
+                if not await self._click_calendar_next(page, backward=backward):
                     logger.info("[date-dom] 未找到日历翻页箭头")
                     break
                 await asyncio.sleep(0.7)
@@ -364,11 +445,10 @@ class DateMixin:
         if await self._click_day_cell_by_onclick(page, t_month, t_day):
             await asyncio.sleep(0.9)  # 等日历把选中值写回输入框
             val = await self._read_date_input_value(page)
-            got = self._parse_month_day(val)
-            if got and got[0] == (t_month or got[0]) and got[1] == t_day:
+            if self._date_value_matches(val, t_year, t_month, t_day):
                 logger.info(f"[date-dom] ✓ 日历DOM直选成功（onclick直点），回读: {val}")
                 return val
-            logger.info(f"[date-dom] onclick直点后回读 '{val}' 与目标({t_month}月{t_day}日)不符")
+            logger.info(f"[date-dom] onclick直点后回读 '{val}' 与目标({target_label})不符")
 
         # 4b. 鼠标坐标兜底（通用站点）：逐候选点击 + 回读自愈（补位格会选中相邻月）
         tried = set()
@@ -385,15 +465,12 @@ class DateMixin:
                 continue
             await asyncio.sleep(0.9)
             val = await self._read_date_input_value(page)
-            got = self._parse_month_day(val)
-            if got:
-                g_month, g_day = got
-                if g_day == t_day and (t_month is None or g_month == t_month):
-                    logger.info(f"[date-dom] ✓ 日历DOM直选成功，回读: {val}")
-                    return val
-                logger.info(
-                    f"[date-dom] 点击后回读 '{val}' 与目标({t_month}月{t_day}日)不符，尝试下一候选"
-                )
+            if self._date_value_matches(val, t_year, t_month, t_day):
+                logger.info(f"[date-dom] ✓ 日历DOM直选成功，回读: {val}")
+                return val
+            logger.info(
+                f"[date-dom] 点击后回读 '{val}' 与目标({target_label})不符，尝试下一候选"
+            )
         logger.info("[date-dom] 候选日期格均未命中目标")
         return None
 
